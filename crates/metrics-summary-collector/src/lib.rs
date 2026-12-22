@@ -152,8 +152,8 @@ pub struct CollectorConfig {
     /// This bounds batching waits, not queue delay while all writers are busy.
     pub group_max_delay_ms: u64,
     /// Listener request/confirmation timeout in milliseconds. Default: 30,000.
-    /// Protocol detection and the TCP handshake share one timeout. HTTP header
-    /// reads and TCP ACK transmission each have their own timeout.
+    /// Protocol detection shares a deadline with the TCP handshake or the first
+    /// HTTP header. Subsequent headers and TCP ACKs each get a fresh timeout.
     pub request_timeout_ms: u64,
     /// Maximum duration of each database write attempt, in milliseconds. Default: 10,000.
     pub db_write_timeout_ms: u64,

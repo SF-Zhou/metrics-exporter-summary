@@ -6,7 +6,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::watch,
     task::JoinSet,
-    time::timeout,
+    time::{timeout, timeout_at, Instant},
 };
 
 enum Protocol {
@@ -66,6 +66,7 @@ impl Collector {
             let Ok(permit) = self.shared().connections.clone().try_acquire_owned() else {
                 continue;
             };
+            let deadline = Instant::now() + wait;
             let collector = self.clone();
             let app = app.clone();
             let mut close = close_rx.clone();
@@ -73,7 +74,7 @@ impl Collector {
                 let protocol = tokio::select! {
                     biased;
                     _ = close.changed() => return permit,
-                    result = timeout(wait, handshake(&collector, &mut socket)) => result,
+                    result = timeout_at(deadline, handshake(&collector, &mut socket)) => result,
                 };
                 let Ok(Ok(protocol)) = protocol else {
                     return permit;
@@ -83,7 +84,7 @@ impl Collector {
                         let _ = tcp::serve(collector, socket, close).await;
                     }
                     Protocol::Http(prefix) => {
-                        super::http::serve(app, socket, prefix, close, wait).await;
+                        super::http::serve(app, socket, prefix, close, wait, deadline).await;
                     }
                 }
                 permit

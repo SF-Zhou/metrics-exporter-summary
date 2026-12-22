@@ -1013,6 +1013,65 @@ async fn fragmented_tcp_prefix_and_token_do_not_block_other_connections() {
 }
 
 #[tokio::test]
+async fn protocol_detection_counts_toward_the_first_http_header_timeout() {
+    let (collector, server, mut http) = slow_http_prefix().await;
+    // The prefix took 20 of 30 seconds. Leave the header terminator missing.
+    http.write_all(b"ET /healthz HTTP/1.1\r\nHost: localhost\r\n")
+        .await
+        .unwrap();
+    elapse_http_time(15).await;
+    until(|| collector.shared().connections.available_permits() == 1).await;
+    server.stop().await;
+    assert!(collector.shutdown(deadline()).await.drained);
+}
+
+#[tokio::test]
+async fn keep_alive_renews_the_full_http_header_timeout() {
+    let (collector, server, mut http) = slow_http_prefix().await;
+    http.write_all(b"ET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    const OK: &str = "HTTP/1.1 200 OK\r\n";
+    let mut status = [0; OK.len()];
+    http.read_exact(&mut status).await.unwrap();
+    assert_eq!(&status, OK.as_bytes());
+
+    // The next header has a full 30 seconds, even though the first had only 10 left.
+    http.write_all(b"G").await.unwrap();
+    elapse_http_time(25).await;
+    http.write_all(b"ET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut response = String::new();
+    http.read_to_string(&mut response).await.unwrap();
+    assert!(response.contains(OK), "{response}");
+    server.stop().await;
+    assert!(collector.shutdown(deadline()).await.drained);
+}
+
+// Keep real time for socket I/O. With time paused, sleep lets the runtime
+// process pending connection tasks and timers before advancing to the wakeup.
+async fn elapse_http_time(seconds: u64) {
+    tokio::time::pause();
+    tokio::time::sleep(Duration::from_secs(seconds)).await;
+    tokio::time::resume();
+}
+
+async fn slow_http_prefix() -> (Collector, TestServer, TcpStream) {
+    let mut cfg = config();
+    cfg.max_connections = 1;
+    cfg.request_timeout_ms = 30_000;
+    let collector = setup(cfg, Arc::new(Record::default()));
+    let server = TestServer::start(&collector, "127.0.0.1:0").await;
+    let mut http = TcpStream::connect(server.address).await.unwrap();
+    http.set_nodelay(true).unwrap();
+    http.write_all(b"G").await.unwrap();
+    until(|| collector.shared().connections.available_permits() == 0).await;
+    elapse_http_time(20).await;
+    (collector, server, http)
+}
+
+#[tokio::test]
 async fn partial_handshakes_release_capacity_on_timeout_and_shutdown() {
     let mut cfg = config();
     cfg.max_connections = 1;
