@@ -13,6 +13,7 @@
 //! | `http` | Yes | `Collector::serve_http`, MessagePack `POST /v1/batches` |
 //! | `tcp` | No | `Collector::serve_tcp`, authenticated framed MessagePack |
 //! | `self-metrics` | Yes | `Collector::bind_self_metrics` and opt-in service telemetry |
+//! | `foldhash` | Yes | Faster batch validation and batch ID lookups for trusted senders |
 //!
 //! Enable `features = ["tcp"]` for both transports, or additionally set
 //! `default-features = false` for TCP only. Without either transport, the library
@@ -20,6 +21,8 @@
 //! The included binary requires at least one explicitly configured listener.
 //! Set `enabled = true` in `[self_metrics]` to export collector metrics to
 //! ClickHouse independently of the ingestion queue.
+//! For untrusted senders, disable `foldhash` and ensure no other dependency
+//! enables `metrics-summary-core/foldhash`. The local recorder always uses foldhash.
 //!
 //! Both listeners accept the configured bind address and serve plaintext.
 //! TLS is a deployment option: use an HTTPS proxy or authenticated TLS tunnel
@@ -91,14 +94,18 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![warn(missing_docs)]
 
+#[cfg(feature = "foldhash")]
+use foldhash::HashMap;
 use metrics_summary_core::{Batch, BatchId, CommitOutcome, ErrorKind, WriteError};
 use metrics_summary_protocol::{AckPolicy, ProtocolLimits, Status};
 use metrics_summary_sink_clickhouse::ClickHouseBatchWriter;
 pub use metrics_summary_sink_clickhouse::PreparedBatch;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+#[cfg(not(feature = "foldhash"))]
+use std::collections::HashMap;
 use std::{
-    collections::{BTreeSet, HashMap, VecDeque},
+    collections::{BTreeSet, VecDeque},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Condvar, Mutex,
@@ -609,7 +616,7 @@ impl Collector {
                 active_workers: writers.len(),
                 last_write_error: None,
                 last_confirmed_unix_ms: None,
-                oldest_pending: HashMap::new(),
+                oldest_pending: HashMap::default(),
             }),
             wake: Condvar::new(),
             counters: Counters::default(),

@@ -29,6 +29,12 @@ Each request streams canonical MessagePack into the deduplication fingerprint.
 Terminal entries expire in completion order. Pending entries stay protected
 until their worker reports completion, including across retries.
 
+The default `foldhash` feature assumes trusted senders. It speeds up duplicate
+checks within batches and batch ID lookups for deduplication and pending work.
+For untrusted senders, build with `--no-default-features --features http,self-metrics`
+to keep HTTP and local self-monitoring while using the standard library hasher
+for incoming batches. The content fingerprint stays the same in both builds.
+
 The collector prepares ClickHouse JSONEachRow before acknowledging ownership.
 Its optional cache is capped at the batch's estimated model size and charged
 by capacity to `max_pending_bytes` through completion. A large expansion or

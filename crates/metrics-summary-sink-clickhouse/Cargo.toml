@@ -13,6 +13,10 @@ documentation = "https://docs.rs/metrics-summary-sink-clickhouse"
 [package.metadata.docs.rs]
 all-features = true
 
+[features]
+default = ["foldhash"]
+foldhash = ["metrics-summary-core/foldhash"]
+
 [dependencies]
 metrics-summary-core.workspace = true
 reqwest.workspace = true

@@ -15,7 +15,8 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["http"]
+default = ["http", "foldhash"]
+foldhash = ["metrics-summary-protocol/foldhash"]
 http = ["dep:reqwest", "dep:url"]
 tcp = []
 [dependencies]

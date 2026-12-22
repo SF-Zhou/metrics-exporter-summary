@@ -13,9 +13,10 @@
 //! | --- | --- | --- |
 //! | `http` | Yes | `Endpoint::Http`, HTTP or HTTPS with certificate verification |
 //! | `tcp` | No | `Endpoint::Tcp`, framed MessagePack with optional external TLS |
+//! | `foldhash` | Yes | Faster duplicate checks during batch validation |
 //!
 //! Enable `tcp` with `features = ["tcp"]`; use `default-features = false` for a
-//! TCP-only client. With neither feature enabled, this crate exports no API.
+//! TCP-only client. With neither transport enabled, this crate exports no API.
 //! Both transports use the same MessagePack batch and acknowledgment format.
 //!
 //! # HTTP example

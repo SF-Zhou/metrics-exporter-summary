@@ -5,6 +5,11 @@ Versioned MessagePack summaries, bounded decoding and HTTP/TCP acknowledgement m
 Part of the metrics-exporter-summary workspace. Every batch includes a nonempty
 hostname, application, instance and a stable source session identity.
 
+The default `foldhash` feature speeds up duplicate checks during batch
+validation. For untrusted senders, disable default features to use the
+standard library hasher. Ensure no other dependency enables
+`metrics-summary-core/foldhash`.
+
 Each request requires `timestamp` (signed Unix nanoseconds at collection
 completion) and `duration_ns` (unsigned monotonic span since the previous
 completion, or recorder creation for the first round). Explicit zero values are

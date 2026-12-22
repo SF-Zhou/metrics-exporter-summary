@@ -80,11 +80,15 @@
 #![warn(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+#[cfg(feature = "foldhash")]
+use foldhash::fast::RandomState;
 use serde::{Deserialize, Serialize};
+#[cfg(not(feature = "foldhash"))]
+use std::hash::RandomState;
 use std::{
     collections::{BTreeMap, HashSet},
     fmt,
-    hash::{BuildHasher, RandomState},
+    hash::BuildHasher,
     mem::size_of,
     sync::{Arc, OnceLock},
     time::Instant,
@@ -250,6 +254,8 @@ impl Batch {
     ///
     /// Additional consumers with identical limits can skip the scan. Different
     /// limits always trigger full validation, even for a previously accepted batch.
+    /// Disable the default `foldhash` feature for untrusted batches to use the
+    /// standard library's randomized hasher for duplicate checks.
     pub fn validate(&self, limits: &ValidationLimits) -> Result<(), ValidationError> {
         self.validate_cached(limits, || self.data.validate(limits))
     }

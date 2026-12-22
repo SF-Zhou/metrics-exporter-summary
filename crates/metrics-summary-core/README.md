@@ -11,10 +11,11 @@ caches the limits and retained byte count. A different set of limits triggers
 full validation. Serialization excludes this cache. Decoded payloads and
 batches rebuilt from `Batch::into_data()` must pass validation independently.
 
-The exporter enables the optional `recorder` feature to use
-`Batch::validate_for_recorder` on locally collected rows. This uses foldhash
-for series identity checks. Use `Batch::validate` for external input. It keeps
-the standard library's randomized hasher even when `recorder` is enabled.
+The default `foldhash` feature speeds up duplicate series and metric ID checks
+in `Batch::validate`. For untrusted batches, disable this feature on every
+dependency path to use the standard library's randomized hasher.
+The exporter independently enables `recorder` for `Batch::validate_for_recorder`,
+which always uses foldhash for trusted local data.
 
 Rows share immutable names and sorted `Labels` across collection rounds.
 Each batch charges the full size of these references to its own budget.
