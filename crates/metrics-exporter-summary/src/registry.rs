@@ -2,7 +2,7 @@ use crate::{
     config::BuildError,
     control::Control,
     diagnostics::{add, Diagnostics},
-    histogram::{HistogramHandle, Shard},
+    histogram::{HistogramHandle, Producer},
     scalar::ScalarHandle,
     Config,
 };
@@ -169,14 +169,18 @@ impl Shared {
         true
     }
     pub fn close_admission(&self) {
-        let _guard = self.registry.lock();
+        // The final sampler pass acquires the registry and each producer/scalar
+        // lock after observing CLOSING. Callers need not wait for registration.
         let _ =
             self.lifecycle
                 .compare_exchange(RUNNING, CLOSING, Ordering::AcqRel, Ordering::Acquire);
     }
     pub fn finish(&self) {
-        let mut registry = self.registry.lock();
-        *registry = Registry::default();
+        let registry = std::mem::take(&mut *self.registry.lock());
+        // Also synchronize a failure shutdown with in-progress shard reservations.
+        for producer in registry.producers.values() {
+            producer.synchronize();
+        }
         self.diagnostics.active_shards.store(0, Ordering::Relaxed);
         self.diagnostics
             .registered_series
@@ -195,7 +199,9 @@ pub(crate) struct Identity {
 #[derive(Default)]
 pub(crate) struct Registry {
     pub series: HashMap<Identity, Arc<Series>>,
-    pub shards: HashMap<(u64, u64), Arc<Shard>>,
+    pub producers: HashMap<u64, Arc<Producer>>,
+    pub next_producer_id: u64,
+    next_histogram_index: usize,
     descriptions: HashMap<(MetricKind, String), Arc<RwLock<Description>>>,
     description_bytes: usize,
     reserved_batch_bytes: usize,
@@ -208,6 +214,8 @@ pub(crate) struct Description {
 }
 pub(crate) struct Series {
     pub id: u64,
+    // Zero-based, dense among histograms only. Unused for scalar series.
+    pub histogram_index: usize,
     name: String,
     labels: BTreeMap<String, String>,
     description: Arc<RwLock<Description>>,
@@ -416,7 +424,12 @@ impl SummaryRecorder {
             description
         };
         registry.next_metric_id += 1;
+        let histogram_index = registry.next_histogram_index;
+        if kind == MetricKind::Histogram {
+            registry.next_histogram_index += 1;
+        }
         let series = Arc::new(Series {
+            histogram_index,
             id: registry.next_metric_id,
             name: identity.name.clone(),
             labels: identity.labels.clone(),

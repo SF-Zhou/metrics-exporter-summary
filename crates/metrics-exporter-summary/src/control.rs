@@ -394,4 +394,26 @@ mod tests {
         drop(worker);
         assert_eq!(slots.load(Ordering::Acquire), 0);
     }
+
+    #[test]
+    fn shutdown_timeout_does_not_wait_for_the_registry() {
+        use crate::Builder;
+        use metrics_summary_sink_memory::{MemorySink, Retention};
+        let (sink, _) = MemorySink::new(Retention::default()).unwrap();
+        let (recorder, control) = Builder::for_service("shutdown", "test")
+            .unwrap()
+            .build(sink)
+            .unwrap();
+        let registry = recorder.shared.registry.lock();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let closer = control.clone();
+        let thread = std::thread::spawn(move || {
+            tx.send(closer.shutdown(Duration::ZERO)).unwrap();
+        });
+        let result = rx.recv_timeout(Duration::from_secs(5));
+        drop(registry);
+        thread.join().unwrap();
+        assert!(matches!(result.unwrap(), Err(ControlError::Timeout { .. })));
+        assert!(control.shutdown_default().unwrap().is_success());
+    }
 }

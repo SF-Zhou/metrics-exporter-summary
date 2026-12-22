@@ -279,7 +279,7 @@ fn idle_threads_are_collected_and_exited_threads_release_shard_capacity() {
 }
 
 #[test]
-fn tls_eviction_returns_to_the_original_shard_and_instances_do_not_mix() {
+fn paged_indices_reuse_shards_beyond_1024_and_instances_do_not_mix() {
     const SERIES: usize = 1025;
     let (first, first_control, first_reader) = setup(Config {
         max_shards: SERIES,
@@ -312,6 +312,85 @@ fn tls_eviction_returns_to_the_original_shard_and_instances_do_not_mix() {
         first_reader.latest().unwrap().id.source_session_id,
         second_reader.latest().unwrap().id.source_session_id
     );
+}
+
+#[test]
+fn concurrent_page_creation_respects_quota_until_final_drain() {
+    const PRODUCERS: usize = 8;
+    const LIMIT: usize = 513;
+    let (recorder, control, reader) = setup(Config {
+        max_shards: LIMIT,
+        ..Default::default()
+    });
+    let handles = metrics::with_local_recorder(&recorder, || {
+        (0..130)
+            .map(|i| metrics::histogram!("series", "i" => i.to_string()))
+            .collect::<Vec<_>>()
+    });
+    for _ in 0..3 {
+        let ready = Barrier::new(PRODUCERS);
+        thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for _ in 0..PRODUCERS {
+                workers.push(scope.spawn(|| {
+                    handles[0].record(1.);
+                    ready.wait();
+                    for h in &handles[1..] {
+                        h.record(1.);
+                    }
+                }));
+            }
+            // Explicit joins wait for TLS destructors as well as the closures.
+            for worker in workers {
+                worker.join().unwrap();
+            }
+        });
+        assert_eq!(control.diagnostics().active_shards, LIMIT as u64);
+        let report = control.flush(WAIT).unwrap();
+        assert!(report.is_success());
+        assert_eq!(
+            reader.get(report.target).unwrap().histogram_samples(),
+            LIMIT as u64
+        );
+        assert_eq!(control.diagnostics().active_shards, 0);
+    }
+    assert_eq!(
+        control.diagnostics().shards_rejected,
+        3 * (PRODUCERS * handles.len() - LIMIT) as u64
+    );
+    assert!(control.shutdown(WAIT).unwrap().is_success());
+}
+
+#[test]
+fn each_active_shard_is_swapped_once_even_during_registration_and_exit() {
+    let (recorder, control, reader) = setup(Config::default());
+    let ready = Barrier::new(5);
+    thread::scope(|scope| {
+        let mut workers = Vec::new();
+        for _ in 0..4 {
+            workers.push(scope.spawn(|| {
+                metrics::with_local_recorder(&recorder, || {
+                    metrics::histogram!("seed").record(1.);
+                    ready.wait();
+                    for i in 0..129 {
+                        metrics::histogram!("during", "i" => i.to_string()).record_many(1., 67);
+                    }
+                });
+            }));
+        }
+        ready.wait();
+        for _ in 0..12 {
+            assert!(control.flush(WAIT).unwrap().is_success());
+        }
+        for worker in workers {
+            worker.join().unwrap();
+        }
+    });
+    assert!(control.flush(WAIT).unwrap().is_success());
+    assert_eq!(control.diagnostics().active_shards, 0);
+    let n = 4 * (1 + 129 * 67);
+    assert_eq!(histogram_totals(&reader), (n, n as f64));
+    assert!(control.shutdown(WAIT).unwrap().is_success());
 }
 
 #[test]

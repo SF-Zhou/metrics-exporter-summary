@@ -1,7 +1,6 @@
 use crate::{
     control::{Command, ControlError, Runtime},
     diagnostics::{add, duration_ns},
-    histogram::Accumulator,
     registry::{Scalar, Series, CLOSED},
     writer::{record_drop, Losses, Work},
 };
@@ -109,36 +108,38 @@ struct Aggregate {
 fn collect(runtime: &Runtime, previous_finished: &mut Instant, losses: &mut Losses) -> BatchId {
     let shared = &runtime.shared;
     let born = Instant::now();
-    let (epoch, mut shards, mut series) = {
+    let (epoch, mut producers) = {
         let mut registry = shared.registry.lock();
         let epoch = registry.epoch;
         registry.epoch = epoch.checked_add(1).expect("collection sequence exhausted");
         (
             epoch,
-            registry.shards.values().cloned().collect::<Vec<_>>(),
-            registry.series.values().cloned().collect::<Vec<_>>(),
+            registry.producers.values().cloned().collect::<Vec<_>>(),
         )
     };
-    shards.sort_unstable_by_key(|shard| (shard.series.id, shard.producer.id));
-    series.sort_unstable_by_key(|series| series.id);
-    let mut swapped = Vec::with_capacity(shards.len());
+    producers.sort_unstable_by_key(|producer| producer.id);
+    let mut swapped = Vec::new();
     let mut retired = Vec::new();
-    for shard in &shards {
-        let replacement = Accumulator::new(epoch + 1, shared.config.digest_compression);
-        let mut state = shard.state.lock();
-        // Observe end BEFORE the swap, while holding the producer's write lock.
-        // Reading end after the swap could discard a final record in the new state.
-        let ended = shard.producer.ended.load(Ordering::Acquire);
-        debug_assert_eq!(state.epoch, epoch);
-        let old = std::mem::replace(&mut *state, replacement);
-        drop(state);
-        if ended {
-            retired.push((shard.producer.id, shard.series.id));
-        }
-        if old.count > 0 {
-            swapped.push((shard.series.clone(), old));
+    for producer in &producers {
+        if let Some(len) = producer.drain(shared.config.digest_compression, &mut swapped) {
+            retired.push((producer.id, len));
         }
     }
+    // Take the series snapshot after the producer scans so it covers even
+    // histograms first registered on a live producer during this collection.
+    let series = {
+        let mut registry = shared.registry.lock();
+        for (id, len) in retired {
+            if registry.producers.remove(&id).is_some() {
+                shared
+                    .diagnostics
+                    .active_shards
+                    .fetch_sub(len as u64, Ordering::Relaxed);
+            }
+        }
+        registry.series.values().cloned().collect::<Vec<_>>()
+    };
+    drop(producers);
     let mut rows: Vec<Row> = Vec::with_capacity(series.len());
     for series in &series {
         let value = match &mut *series.scalar.lock() {
@@ -156,17 +157,6 @@ fn collect(runtime: &Runtime, previous_finished: &mut Instant, losses: &mut Loss
             rows.push(series.row(value));
         }
     }
-    if !retired.is_empty() {
-        let mut registry = shared.registry.lock();
-        for key in retired {
-            registry.shards.remove(&key);
-        }
-        shared
-            .diagnostics
-            .active_shards
-            .store(registry.shards.len() as u64, Ordering::Relaxed);
-    }
-    drop(shards);
     let mut aggregates: BTreeMap<u64, Aggregate> = BTreeMap::new();
     for (series, mut state) in swapped {
         state.compress();
