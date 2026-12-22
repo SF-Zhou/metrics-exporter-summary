@@ -90,8 +90,9 @@ not an exact allocator/RSS peak. A nonallocating schema scan checks every array
 count and string/binary length before deserialization, including row, label and
 source-attribute limits. Its fixed schema is nonrecursive, rejecting unexpected
 nested containers immediately; the deserializer additionally has a depth limit
-of 16. Encoding counts bytes before allocating its exact-size output buffer and
-applies the same preflight checks as decoding.
+of 16. Encoding serializes once into a buffer that grows geometrically up to
+the wire budget. It applies the same preflight checks to the resulting bytes
+as decoding.
 Account for encoded bodies, temporary decoding and retained batches separately
 when choosing collector request concurrency.
 

@@ -592,7 +592,7 @@ collector 的一次组写及重试有独立截止时间，已接收的 Enqueued 
 
 `max_series` 仅为数量上限，注册还必须满足完整行的字节预留预算，不能将默认 10,000 视为保证接纳的序列数。MessagePack 解码在创建受控模型前限制输入和结构大小，并在接收完成后执行完整模型验证。畸形消息、超限数据和多余内容必须整批拒绝；相同限制下合法发送模型应能完整 roundtrip。编码、临时解码工作空间、最终保留模型和 collector 排队预算分别核算，这些预算不等于实际 RSS 峰值保证；collector 网络并发还需计入同时存在的请求体及临时解码开销。
 
-Sink 在新 I/O 或可见提交开始前检查单调 deadline，并据此限制可中断等待。本地分配、校验和析构不能抢占，因此函数返回时刻可能晚于 deadline；已经完成的发布不能因此误报 NotCommitted。MemorySink 先按缓存大小准备完整替换历史，最终检查 deadline 后交换状态，旧快照在解锁后回收；规划超时不改变任何可见历史或淘汰计数。
+Sink 在新 I/O 或可见提交开始前检查单调 deadline，并据此限制可中断等待。本地分配、校验和析构不能抢占，因此函数返回时刻可能晚于 deadline；已经完成的发布不能因此误报 NotCommitted。MemorySink 先计算需淘汰的前缀并预留容量，最终检查 deadline 后持锁移出前缀并追加新快照。旧快照在解锁后回收，规划超时不改变可见历史和淘汰计数。
 
 记 S 为实际存在的 histogram 分片数，B 为每分片缓冲容量，C 为草图规模，则主要内存为：
 
@@ -712,6 +712,6 @@ t-digest 不承诺通用的固定相对误差。要验证顺序、重复值、�
 4. HTTP/TCP 的 TLS 代理、collector 合批、重试、关闭预算，以及部署所需的 ACK 策略；默认 Enqueued 不等于持久交付。
 5. 实际生产环境的分位数误差、热路径延迟、最终入库延迟与内存观测。公开基准不替代业务现场容量验证。
 
-三种后端和多 crate 均在当前仓库实现。MSRV 为 Rust 1.100，依赖版本约束由各 `Cargo.toml` 声明；workspace 使用考虑 `rust-version` 的 resolver 3。`Cargo.lock` 在本地生成且不纳入版本控制。CI、镜像构建和发布验证先生成 lockfile，再用 `--locked` 保持同一次验证的解析结果；需要复现时应随构建产物保存该文件。ClickHouse 验证版本为 26.8.6.5 LTS，DDL、查询及真实集成测试在 `deploy/clickhouse` 和相关 crate 测试目录中。发布到外部 registry 或修改已有生产库不属于当前交付。
+三种后端和多 crate 均在当前仓库实现。MSRV 为 Rust 1.100，依赖版本约束由各 `Cargo.toml` 声明；workspace 使用考虑 `rust-version` 的 resolver 3。`Cargo.lock` 在本地生成且不纳入版本控制。CI、镜像构建和发布验证先生成 lockfile，再用 `--locked` 保持同一次验证的解析结果；标签发布流程用同一份 lockfile 运行工作区测试、发布预演和发布，并将其归档到本次运行的构建产物中。ClickHouse 验证版本为 26.8.6.5 LTS，DDL、查询及真实集成测试在 `deploy/clickhouse` 和相关 crate 测试目录中。发布到外部 registry 或修改已有生产库不属于当前交付。
 
 HTTP/TCP wire v1 使用 MessagePack，拒绝压缩消息以保证接收和解码限额可直接核算；以后增加压缩需要独立协议能力协商和解压预算。部署模板使用 `listen = "0.0.0.0:9091"` 同时接收 HTTP 和 TCP。应用可以直连，也可以经 HTTPS 代理或 TCP TLS 隧道连接。服务端对两种协议的指标上报都要求 Bearer token 认证。remote 和 collector 始终支持两种协议，即使关闭所有默认 feature 也可使用 HTTP 与 TCP。部署模板、健康/诊断、优雅退出和认证配置见 `deploy/collector`。
