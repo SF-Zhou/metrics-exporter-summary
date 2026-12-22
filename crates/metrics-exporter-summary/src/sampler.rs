@@ -29,7 +29,7 @@ pub(crate) fn run(runtime: Arc<Runtime>, commands: Receiver<Command>) {
                 }
             }
             let ticket = runtime.ensure_shutdown();
-            let target = collect(&runtime, &mut previous_finished, &mut losses);
+            let target = collect(&runtime, &mut previous_finished, &mut losses, true);
             ticket.set_target(target);
             runtime.queue.barrier(Work::Barrier {
                 ticket,
@@ -76,7 +76,7 @@ pub(crate) fn run(runtime: Arc<Runtime>, commands: Receiver<Command>) {
                     }));
                     continue;
                 }
-                let target = collect(&runtime, &mut previous_finished, &mut losses);
+                let target = collect(&runtime, &mut previous_finished, &mut losses, false);
                 ticket.set_target(target);
                 runtime.queue.barrier(Work::Barrier {
                     ticket,
@@ -86,7 +86,7 @@ pub(crate) fn run(runtime: Arc<Runtime>, commands: Receiver<Command>) {
                 });
             }
             None => {
-                collect(&runtime, &mut previous_finished, &mut losses);
+                collect(&runtime, &mut previous_finished, &mut losses, false);
             }
         }
         // Manual collection resets the periodic delay. Missed wall-clock periods
@@ -171,7 +171,12 @@ fn summarize(shards: Vec<Accumulator>, compression: usize) -> Result<MetricValue
     Ok(value)
 }
 
-fn collect(runtime: &Runtime, previous_finished: &mut Instant, losses: &mut Losses) -> BatchId {
+fn collect(
+    runtime: &Runtime,
+    previous_finished: &mut Instant,
+    losses: &mut Losses,
+    closing: bool,
+) -> BatchId {
     let shared = &runtime.shared;
     let born = Instant::now();
     let (epoch, mut producers) = {
@@ -217,7 +222,7 @@ fn collect(runtime: &Runtime, previous_finished: &mut Instant, losses: &mut Loss
     drop(producers);
     let mut rows: Vec<Row> = Vec::with_capacity(series.len());
     for series in &series {
-        if let Some(value) = series.scalar.sample() {
+        if let Some(value) = series.scalar.sample(closing) {
             rows.push(series.row(value));
         }
     }

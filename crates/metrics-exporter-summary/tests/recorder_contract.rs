@@ -46,6 +46,24 @@ fn histogram_totals(reader: &SnapshotReader) -> (u64, f64) {
         })
 }
 
+fn counter_totals(reader: &SnapshotReader, name: Option<&str>) -> u64 {
+    reader
+        .after(None, usize::MAX)
+        .unwrap()
+        .snapshots
+        .iter()
+        .flat_map(|batch| &batch.rows)
+        .filter_map(|row| match row.value {
+            MetricValue::CounterDelta { delta_value }
+                if name.is_none_or(|expected| row.name.as_ref() == expected) =>
+            {
+                Some(delta_value)
+            }
+            _ => None,
+        })
+        .sum()
+}
+
 #[test]
 fn canonical_registration_kind_separation_and_hostname() {
     let (recorder, control, reader) = setup(Config::default());
@@ -103,18 +121,7 @@ fn shared_handles_concurrent_collect_and_thread_exit_conserve_samples() {
     });
     let report = control.shutdown(WAIT).unwrap();
     assert!(report.is_success(), "{report:?}");
-    let counter_total: u64 = reader
-        .after(None, usize::MAX)
-        .unwrap()
-        .snapshots
-        .iter()
-        .flat_map(|batch| &batch.rows)
-        .filter_map(|row| match row.value {
-            MetricValue::CounterDelta { delta_value } => Some(delta_value),
-            _ => None,
-        })
-        .sum();
-    assert_eq!(counter_total, (THREADS * PER_THREAD) as u64);
+    assert_eq!(counter_totals(&reader, None), (THREADS * PER_THREAD) as u64);
     assert_eq!(
         histogram_totals(&reader),
         (
@@ -1009,31 +1016,53 @@ fn wall_clock_rollback_changes_timestamps_without_reordering_or_invalidating_bat
 #[test]
 fn shutdown_racing_producers_conserves_every_accepted_observation() {
     let (recorder, control, reader) = setup(Config::default());
-    let histogram = metrics::with_local_recorder(&recorder, || metrics::histogram!("racing"));
-    let start = Arc::new(Barrier::new(9));
+    let (histogram, counter, gauge) = metrics::with_local_recorder(&recorder, || {
+        (
+            metrics::histogram!("racing"),
+            metrics::counter!("racing.c"),
+            metrics::gauge!("racing.g"),
+        )
+    });
+    let start = Barrier::new(9);
     thread::scope(|scope| {
         for _ in 0..8 {
-            let start = start.clone();
-            let histogram = histogram.clone();
-            scope.spawn(move || {
-                histogram.record(1.0); // Each producer has accepted data before closing.
+            scope.spawn(|| {
+                // Each producer records accepted data before admission closes.
+                histogram.record(1.0);
+                counter.increment(1);
+                gauge.increment(1.0);
                 start.wait();
                 for _ in 0..10_000 {
                     histogram.record(1.0);
+                    counter.increment(1);
+                    gauge.increment(1.0);
                 }
             });
         }
         start.wait();
         assert!(control.shutdown(WAIT).unwrap().is_success());
     });
+    let gauge_total = reader
+        .latest()
+        .unwrap()
+        .rows
+        .iter()
+        .find_map(|row| match row.value {
+            MetricValue::GaugeSnapshot { current_value } => Some(current_value as u64),
+            _ => None,
+        })
+        .unwrap();
     let diagnostics = control.diagnostics();
     assert_eq!(
         histogram_totals(&reader).0,
         diagnostics.accepted_histogram_samples
     );
     assert_eq!(
-        diagnostics.accepted_histogram_samples + diagnostics.closing_rejections,
-        8 * 10_001
+        diagnostics.accepted_histogram_samples
+            + counter_totals(&reader, None)
+            + gauge_total
+            + diagnostics.closing_rejections,
+        3 * 8 * 10_001
     );
     assert_eq!(diagnostics.active_shards, 0);
 }
@@ -1401,4 +1430,109 @@ fn windows_share_series_metadata_and_keep_the_original_unit_snapshot() {
     ));
     assert_eq!(before.unit, None);
     assert_eq!(after.unit.as_deref(), Some("seconds"));
+}
+
+#[test]
+fn scalar_fast_to_slow_transitions_preserve_totals_and_bounds() {
+    const THREADS: usize = 8;
+    const PER_THREAD: usize = 10_000;
+    const HALF: usize = PER_THREAD / 2 + 1;
+    const TOTAL_INCREMENTS: u64 = (THREADS * PER_THREAD) as u64;
+    const MID_ABS: u64 = TOTAL_INCREMENTS / 2 + 500;
+    // Before the first `absolute(MID_ABS)` runs, at least one thread has completed
+    // `HALF` increments and all threads together have completed at most `THREADS * HALF`.
+    const MIN_BEFORE_VERIFY: u64 = TOTAL_INCREMENTS + (MID_ABS - (THREADS * HALF) as u64);
+    const MAX_BEFORE_VERIFY: u64 = TOTAL_INCREMENTS + (MID_ABS - HALF as u64);
+    const VERIFY_ABS: u64 = TOTAL_INCREMENTS + 100_000;
+
+    let (recorder, control, reader) = setup(Config::default());
+    let (boundary, abs_race, unset_ovf, zero_init, min_gauge, max_race) =
+        metrics::with_local_recorder(&recorder, || {
+            (
+                metrics::counter!("c.boundary"),
+                metrics::counter!("c.abs_race"),
+                metrics::gauge!("g.unset_ovf"),
+                metrics::gauge!("g.zero_init"),
+                metrics::gauge!("g.min"),
+                metrics::gauge!("g.max_race"),
+            )
+        });
+
+    // Counter crosses FAST_TOTAL_LIMIT (2^63 -> 2^63 + 1) on fast path and seals before wrap.
+    boundary.increment(i64::MAX as u64);
+    assert!(control.flush(WAIT).unwrap().is_success());
+    boundary.increment(1);
+    assert!(control.flush(WAIT).unwrap().is_success());
+    boundary.increment(1);
+    assert!(control.flush(WAIT).unwrap().is_success());
+    boundary.increment(i64::MAX as u64);
+    boundary.increment(i64::MAX as u64 - 1);
+    assert!(control.flush(WAIT).unwrap().is_success());
+    boundary.increment(1);
+    assert_eq!(control.diagnostics().arithmetic_overflows, 2);
+    assert_eq!(counter_totals(&reader, Some("c.boundary")), u64::MAX);
+
+    // Gauge unset overflow stays omitted; +0 initializes Some(0); i64::MIN seals and recovers.
+    unset_ovf.decrement(i64::MIN as f64);
+    zero_init.increment(0.0);
+    min_gauge.set(i64::MIN as f64);
+    min_gauge.increment(1.0);
+    assert_eq!(control.diagnostics().arithmetic_overflows, 3);
+
+    let base = i64::MAX - (THREADS as i64) * (PER_THREAD as i64);
+    max_race.set((base - (base & 0x7ff)) as f64);
+    max_race.increment((base & 0x7ff) as f64);
+    let start = Barrier::new(THREADS + 1);
+    thread::scope(|scope| {
+        for _ in 0..THREADS {
+            scope.spawn(|| {
+                start.wait();
+                for step in 0..PER_THREAD {
+                    abs_race.increment(1);
+                    if step == PER_THREAD / 2 {
+                        abs_race.absolute(MID_ABS);
+                    }
+                    max_race.increment(1.0);
+                }
+            });
+        }
+        start.wait();
+        for _ in 0..4 {
+            assert!(control.flush(WAIT).unwrap().is_success());
+        }
+    });
+
+    assert!(control.flush(WAIT).unwrap().is_success());
+    let exported_before = counter_totals(&reader, Some("c.abs_race"));
+    assert!(
+        (MIN_BEFORE_VERIFY..=MAX_BEFORE_VERIFY).contains(&exported_before),
+        "expected {exported_before} in {MIN_BEFORE_VERIFY}..={MAX_BEFORE_VERIFY}"
+    );
+    abs_race.absolute(VERIFY_ABS);
+    let report = control.shutdown(WAIT).unwrap();
+    assert!(report.is_success());
+    let batch = reader.get(report.target).unwrap();
+    let find_gauge = |name| {
+        batch.rows.iter().find_map(|r| match r.value {
+            MetricValue::GaugeSnapshot { current_value } if r.name.as_ref() == name => {
+                Some(current_value)
+            }
+            _ => None,
+        })
+    };
+    let final_delta = batch
+        .rows
+        .iter()
+        .find_map(|r| match r.value {
+            MetricValue::CounterDelta { delta_value } if r.name.as_ref() == "c.abs_race" => {
+                Some(delta_value)
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(VERIFY_ABS - final_delta, exported_before);
+    assert_eq!(find_gauge("g.unset_ovf"), None);
+    assert_eq!(find_gauge("g.zero_init"), Some(0));
+    assert_eq!(find_gauge("g.min"), Some(i64::MIN + 1));
+    assert_eq!(find_gauge("g.max_race"), Some(i64::MAX));
 }

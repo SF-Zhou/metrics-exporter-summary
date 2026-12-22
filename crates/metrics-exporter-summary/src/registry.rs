@@ -602,7 +602,7 @@ impl Recorder for SummaryRecorder {
         self.describe(MetricKind::Histogram, key, unit, description);
     }
     fn register_counter(&self, key: &Key, _: &Metadata<'_>) -> Counter {
-        self.register(Scalar::Counter(Mutex::default()), key)
+        self.register(Scalar::counter(), key)
             .map(|series| {
                 Counter::from_arc(Arc::new(ScalarHandle {
                     shared: self.shared.clone(),
@@ -612,7 +612,7 @@ impl Recorder for SummaryRecorder {
             .unwrap_or_else(Counter::noop)
     }
     fn register_gauge(&self, key: &Key, _: &Metadata<'_>) -> Gauge {
-        self.register(Scalar::Gauge(Mutex::default()), key)
+        self.register(Scalar::gauge(), key)
             .map(|series| {
                 Gauge::from_arc(Arc::new(ScalarHandle {
                     shared: self.shared.clone(),
