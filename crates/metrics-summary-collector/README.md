@@ -27,6 +27,13 @@ ClickHouse stores each supplied label in its matching string column, which must
 already exist in the destination table. Conflicts with storage fields are rejected
 before the collector accepts ownership.
 
+The built-in writer checks deployed label columns when the group is ready.
+If a column is missing or has an incompatible type before the first INSERT,
+the collector drops each affected source batch in full and writes the remaining
+batches together. An Enqueued ACK still only confirms admission. Monitor
+`dropped_after_acceptance` and `last_write_error` for failed batches. A shared
+schema failure or an uncertain previous commit keeps the group intact.
+
 Each request streams canonical MessagePack into the deduplication fingerprint.
 Terminal entries expire in completion order. Pending entries stay protected
 until their worker reports completion, including across retries.

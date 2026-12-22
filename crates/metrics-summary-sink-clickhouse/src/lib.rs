@@ -111,8 +111,8 @@
 #![warn(missing_docs)]
 
 use metrics_summary_core::{
-    Batch, CommitOutcome, CompletionBoundary, ErrorKind, MetricValue, Row, Sink, ValidationLimits,
-    WriteError,
+    Batch, BatchId, CommitOutcome, CompletionBoundary, ErrorKind, MetricValue, Row, Sink,
+    ValidationLimits, WriteError,
 };
 use reqwest::blocking::Client;
 use serde::{ser::SerializeMap, Deserialize, Serialize, Serializer};
@@ -390,6 +390,28 @@ impl fmt::Debug for ClickHouseBatchWriter {
     }
 }
 
+/// Failure of a prepared group, with source identities only when label
+/// validation isolated the failure before the first INSERT.
+#[derive(Debug, thiserror::Error)]
+#[error("{error}")]
+pub struct GroupWriteError {
+    /// Classification and commit outcome of the entire attempt.
+    #[source]
+    pub error: WriteError,
+    /// Batches with missing or mistyped label columns. Empty for group-wide
+    /// failures, timeouts, and all errors after an INSERT was attempted.
+    pub incompatible_batches: BTreeSet<BatchId>,
+}
+
+impl From<WriteError> for GroupWriteError {
+    fn from(error: WriteError) -> Self {
+        Self {
+            error,
+            incompatible_batches: BTreeSet::new(),
+        }
+    }
+}
+
 impl ClickHouseBatchWriter {
     /// Validates configuration and creates an uninitialized writer.
     ///
@@ -428,6 +450,7 @@ impl ClickHouseBatchWriter {
         deadline: Instant,
     ) -> Result<(), WriteError> {
         self.write_batches(batches.iter().map(|batch| (batch.as_ref(), None)), deadline)
+            .map_err(|failure| failure.error)
     }
 
     /// Writes a group preflighted by [`PreparedBatch::new`]. Reuses cached
@@ -438,6 +461,19 @@ impl ClickHouseBatchWriter {
         batches: &[PreparedBatch],
         deadline: Instant,
     ) -> Result<(), WriteError> {
+        self.write_prepared_detailed(batches, deadline)
+            .map_err(|failure| failure.error)
+    }
+
+    /// Like [`Self::write_prepared`], but identifies incompatible source batches
+    /// when a label check fails. No rows are inserted in that case. A collector
+    /// may submit the remaining batches together if no prior attempt could have
+    /// committed any part of this group.
+    pub fn write_prepared_detailed(
+        &mut self,
+        batches: &[PreparedBatch],
+        deadline: Instant,
+    ) -> Result<(), GroupWriteError> {
         self.write_batches(
             batches
                 .iter()
@@ -450,10 +486,10 @@ impl ClickHouseBatchWriter {
         &mut self,
         batches: impl ExactSizeIterator<Item = (&'a Batch, Option<&'a [Vec<u8>; 2]>)> + Clone,
         deadline: Instant,
-    ) -> Result<(), WriteError> {
+    ) -> Result<(), GroupWriteError> {
         check_deadline(deadline, CommitOutcome::NotCommitted)?;
         if batches.len() > self.config.max_group_batches {
-            return Err(invalid("too many batches in ClickHouse group"));
+            return Err(invalid("too many batches in ClickHouse group").into());
         }
         let mut bytes = 0usize;
         let mut rows = 0usize;
@@ -464,7 +500,8 @@ impl ClickHouseBatchWriter {
                 if previous != batch {
                     return Err(invalid(
                         "conflicting content for the same ClickHouse source BatchId",
-                    ));
+                    )
+                    .into());
                 }
             }
             batch
@@ -477,13 +514,13 @@ impl ClickHouseBatchWriter {
                 .checked_add(batch.rows.len())
                 .ok_or_else(|| invalid("group row count overflow"))?;
             if bytes > self.config.max_group_bytes || rows > self.config.max_group_rows {
-                return Err(invalid("ClickHouse group exceeds configured limits"));
+                return Err(invalid("ClickHouse group exceeds configured limits").into());
             }
             timestamp(batch.timestamp)?;
         }
         let mut output = JsonOutput::new(self.config.max_encoded_bytes, usize::MAX);
         let mut required_labels: [BTreeSet<&str>; 2] = std::array::from_fn(|_| BTreeSet::new());
-        for (batch, cached) in batches {
+        for (batch, cached) in batches.clone() {
             for row in &batch.rows {
                 check_deadline(deadline, CommitOutcome::NotCommitted)?;
                 // verify_schema checks both default columns on both tables.
@@ -507,9 +544,28 @@ impl ClickHouseBatchWriter {
             }
         }
         if rows == 0 {
-            return check_deadline(deadline, CommitOutcome::NotCommitted).map(|_| ());
+            check_deadline(deadline, CommitOutcome::NotCommitted)?;
+            return Ok(());
         }
-        self.verify_label_columns(&required_labels, deadline)?;
+        if !self.labels_compatible(&required_labels, deadline)? {
+            // Only a failed label check needs a second pass. Use the same schema
+            // snapshot for every source, even when multiple columns are absent.
+            let mut incompatible_batches = BTreeSet::new();
+            for (batch, _) in batches {
+                for row in &batch.rows {
+                    check_deadline(deadline, CommitOutcome::NotCommitted)?;
+                    let columns = &self.schema_columns[table_index(row)];
+                    if row.labels.keys().any(|key| !is_string_column(columns, key)) {
+                        incompatible_batches.insert(batch.id);
+                        break;
+                    }
+                }
+            }
+            return Err(GroupWriteError {
+                error: invalid("ClickHouse label column is missing or has the wrong type"),
+                incompatible_batches,
+            });
+        }
         let names = [
             &self.config.tables.counters,
             &self.config.tables.distributions,
@@ -523,7 +579,7 @@ impl ClickHouseBatchWriter {
                 if any_committed {
                     error.outcome = CommitOutcome::Unknown;
                 }
-                return Err(error);
+                return Err(error.into());
             }
             any_committed = true;
         }
@@ -592,10 +648,7 @@ impl ClickHouseBatchWriter {
                 return Err(invalid("ClickHouse TIMESTAMP column must be DateTime"));
             }
             for name in ["metricName", "host", "instance"] {
-                if !matches!(
-                    columns.get(name).map(String::as_str),
-                    Some("String" | "LowCardinality(String)")
-                ) {
+                if !is_string_column(columns, name) {
                     return Err(invalid(
                         "ClickHouse metricName or label column is missing or has the wrong type",
                     ));
@@ -616,11 +669,11 @@ impl ClickHouseBatchWriter {
         Ok(())
     }
 
-    fn verify_label_columns(
+    fn labels_compatible(
         &mut self,
         required: &[BTreeSet<&str>; 2],
         deadline: Instant,
-    ) -> Result<(), WriteError> {
+    ) -> Result<bool, WriteError> {
         let missing_cached_column = self
             .schema_columns
             .iter()
@@ -632,17 +685,13 @@ impl ClickHouseBatchWriter {
         for (columns, labels) in self.schema_columns.iter().zip(required) {
             for &label in labels {
                 check_deadline(deadline, CommitOutcome::NotCommitted)?;
-                if !matches!(
-                    columns.get(label).map(String::as_str),
-                    Some("String" | "LowCardinality(String)")
-                ) {
-                    return Err(invalid(
-                        "ClickHouse label column is missing or has the wrong type",
-                    ));
+                if !is_string_column(columns, label) {
+                    return Ok(false);
                 }
             }
         }
-        check_deadline(deadline, CommitOutcome::NotCommitted).map(|_| ())
+        check_deadline(deadline, CommitOutcome::NotCommitted)?;
+        Ok(true)
     }
 
     fn insert(&self, table: &str, body: Vec<u8>, deadline: Instant) -> Result<(), WriteError> {
@@ -763,6 +812,13 @@ impl ClickHouseBatchWriter {
             ),
         ))
     }
+}
+
+fn is_string_column(columns: &BTreeMap<String, String>, name: &str) -> bool {
+    matches!(
+        columns.get(name).map(String::as_str),
+        Some("String" | "LowCardinality(String)")
+    )
 }
 
 const VALUE_COLUMNS: [&[(&str, &str)]; 2] = [
