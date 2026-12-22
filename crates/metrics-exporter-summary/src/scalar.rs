@@ -57,6 +57,14 @@ impl Scalar {
         }
     }
 
+    pub fn seal_on_failure(&self) {
+        match self {
+            Self::Counter(counter) => counter.seal_locked(&mut counter.slow.lock()),
+            Self::Gauge(gauge) => gauge.seal_locked(&mut gauge.slow.lock()),
+            _ => {}
+        }
+    }
+
     pub fn sample(&self, closing: bool) -> Option<MetricValue> {
         match self {
             Self::Counter(counter) => Some(MetricValue::CounterDelta {
@@ -336,6 +344,59 @@ mod tests {
         }
         assert_eq!(encode_gauge(i64::MIN), None);
         assert_eq!(encode_gauge(i64::MAX), None);
+    }
+
+    #[test]
+    fn failed_sampler_seals_fast_paths_before_closed() {
+        use crate::{Builder, Clock, Config, ControlError, Lifecycle};
+        use metrics_summary_sink_memory::{MemorySink, Retention};
+        use std::{sync::atomic::AtomicBool, time::Duration};
+
+        struct FailClock(AtomicBool);
+        impl Clock for FailClock {
+            fn unix_nanos(&self) -> i64 {
+                assert!(!self.0.load(Ordering::Relaxed), "injected sampler error");
+                1
+            }
+        }
+
+        let clock = Arc::new(FailClock(AtomicBool::new(false)));
+        let (sink, _) = MemorySink::new(Retention::default()).unwrap();
+        let (recorder, control) = Builder::for_service("test", "worker")
+            .unwrap()
+            .clock(clock.clone())
+            .config(Config {
+                collect_interval: None,
+                ..Default::default()
+            })
+            .build(sink)
+            .unwrap();
+        metrics::with_local_recorder(&recorder, || {
+            metrics::counter!("counter").increment(0);
+            metrics::gauge!("gauge").set(1.);
+        });
+        let series: Vec<_> = recorder
+            .shared
+            .registry
+            .lock()
+            .series
+            .values()
+            .cloned()
+            .collect();
+        assert_eq!(series.len(), 2);
+        clock.0.store(true, Ordering::Relaxed);
+        assert!(matches!(
+            control.flush(Duration::from_secs(5)),
+            Err(ControlError::WorkerFailed)
+        ));
+        assert_eq!(control.lifecycle(), Lifecycle::Closed);
+        for entry in series {
+            match &entry.scalar {
+                Scalar::Counter(c) => assert_eq!(c.pending.load(Ordering::Relaxed), COUNTER_SEALED),
+                Scalar::Gauge(g) => assert_eq!(g.word.load(Ordering::Relaxed), GAUGE_SEALED),
+                _ => unreachable!(),
+            }
+        }
     }
 
     #[test]

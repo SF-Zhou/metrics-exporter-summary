@@ -207,6 +207,19 @@ impl Runtime {
         add(&self.shared.diagnostics.worker_panics, 1);
         self.shared.close_admission();
         self.queue.abort(&self.shared);
+        // A failed sampler can skip the final collection. Close the atomic
+        // update paths before publishing CLOSED, even for retained handles.
+        let series: Vec<_> = self
+            .shared
+            .registry
+            .lock()
+            .series
+            .values()
+            .cloned()
+            .collect();
+        for series in series {
+            series.scalar.seal_on_failure();
+        }
         self.shared.finish();
         for ticket in self.tickets.lock().iter().filter_map(Weak::upgrade) {
             ticket.complete(Err(ControlError::WorkerFailed));
