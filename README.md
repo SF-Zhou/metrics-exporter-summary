@@ -26,8 +26,8 @@ The memory sink needs no database or async runtime.
 
 ```toml
 [dependencies]
-metrics-exporter-summary = "=0.1.0-rc.1"
-metrics-summary-sink-memory = "=0.1.0-rc.1"
+metrics-exporter-summary = "=0.1.0-rc.2"
+metrics-summary-sink-memory = "=0.1.0-rc.2"
 ```
 
 Save this as `src/main.rs` and run `cargo run`. The example uses a local recorder
@@ -180,19 +180,20 @@ matching `String` or `LowCardinality(String)` column in every table that receive
 
 ### Collector configuration
 
-Build the collector from this checkout and validate the
-[sample configuration](deploy/collector/collector.toml) without opening a
-listener or writing to ClickHouse.
+Install the release candidate and validate the
+[sample configuration](deploy/collector/collector.toml) from the workspace root.
+The check runs without opening a listener or writing to ClickHouse.
 
 ```sh
-cargo build --release -p metrics-summary-collector
-target/release/metrics-summary-collector --config deploy/collector/collector.toml --check-config
+cargo install metrics-summary-collector --version '=0.1.0-rc.2' --locked
+metrics-summary-collector --config deploy/collector/collector.toml --check-config
 ```
 
 The collector accepts HTTP and framed TCP on **one port**. The template sets
 `listen = "0.0.0.0:9091"`. Clients can use `http://127.0.0.1:9091/v1/batches`
-or `tcp://127.0.0.1:9091` on the same host. If you run the published
-`0.1.0-rc.1` binary, use [its separate listener configuration](https://github.com/SF-Zhou/metrics-exporter-summary/blob/v0.1.0-rc.1/deploy/collector/README.md).
+or `tcp://127.0.0.1:9091` on the same host. When upgrading from rc.1, replace
+`http_listen` and `tcp_listen` with `listen` and update clients and proxies to
+use the shared address. See the [deployment guide](deploy/collector/README.md).
 
 Supply `METRICS_COLLECTOR_TOKEN` and any required `CLICKHOUSE_PASSWORD` through
 the environment. For encrypted transport, terminate TLS at an HTTPS proxy or

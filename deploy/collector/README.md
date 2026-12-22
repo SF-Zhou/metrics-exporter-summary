@@ -2,8 +2,15 @@
 
 ## Build and configure
 
-Build from this checkout to use the shared listener. For the published
-`0.1.0-rc.1` binary, follow the [versioned deployment guide](https://github.com/SF-Zhou/metrics-exporter-summary/blob/v0.1.0-rc.1/deploy/collector/README.md).
+Install rc.2 and download the matching configuration template.
+
+```sh
+cargo install metrics-summary-collector --version '=0.1.0-rc.2' --locked
+curl -fsSL -o collector-rc.2.toml https://raw.githubusercontent.com/SF-Zhou/metrics-exporter-summary/v0.1.0-rc.2/deploy/collector/collector.toml
+metrics-summary-collector --config collector-rc.2.toml --check-config
+```
+
+To build from a checkout, run the following commands from the workspace root.
 
 ```sh
 cargo build --release -p metrics-summary-collector
@@ -17,7 +24,8 @@ Set one top-level address in [collector.toml](collector.toml).
 listen = "0.0.0.0:9091"
 ```
 
-Use a private IP or loopback to restrict the bind address. When upgrading,
+Use a private IP or loopback to restrict the bind address. When upgrading
+from [rc.1](https://github.com/SF-Zhou/metrics-exporter-summary/blob/v0.1.0-rc.1/deploy/collector/README.md),
 replace `http_listen` and `tcp_listen` with `listen` and update clients,
 port mappings and proxies to use the chosen port. On the collector host,
 the [remote example](../../crates/metrics-summary-sink-remote/examples/remote.rs)

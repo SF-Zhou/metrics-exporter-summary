@@ -14,8 +14,8 @@
 //!
 //! ```toml
 //! [dependencies]
-//! metrics-exporter-summary = "0.1.0-rc.1"
-//! metrics-summary-sink-memory = "0.1.0-rc.1"
+//! metrics-exporter-summary = "=0.1.0-rc.2"
+//! metrics-summary-sink-memory = "=0.1.0-rc.2"
 //! ```
 //!
 //! This example uses a local recorder and deterministic manual collection, so it
