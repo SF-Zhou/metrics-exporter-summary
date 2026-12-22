@@ -14,8 +14,13 @@ use std::{
 use tdigest::TDigest;
 
 pub(crate) fn run(runtime: Arc<Runtime>, commands: Receiver<Command>) {
-    let interval = runtime.shared.config.collect_interval;
-    let mut next = interval.map(|duration| Instant::now() + duration);
+    let next_deadline = || {
+        runtime.shared.config.collect_interval.map(|interval| {
+            let delay = runtime.shared.clock.time_until_next_interval(interval);
+            Instant::now() + delay
+        })
+    };
+    let mut next = next_deadline();
     let mut previous_finished = runtime.shared.started_at;
     let mut losses = Losses::default();
     loop {
@@ -41,16 +46,14 @@ pub(crate) fn run(runtime: Arc<Runtime>, commands: Receiver<Command>) {
             return;
         }
         let command = match next {
-            Some(next) => {
-                match commands.recv_timeout(next.saturating_duration_since(Instant::now())) {
-                    Ok(command) => Some(command),
-                    Err(RecvTimeoutError::Timeout) => None,
-                    Err(RecvTimeoutError::Disconnected) => {
-                        runtime.shared.close_admission();
-                        continue;
-                    }
+            Some(next) => match commands.recv_deadline(next) {
+                Ok(command) => Some(command),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => {
+                    runtime.shared.close_admission();
+                    continue;
                 }
-            }
+            },
             None => match commands.recv() {
                 Ok(command) => Some(command),
                 Err(_) => {
@@ -90,9 +93,9 @@ pub(crate) fn run(runtime: Arc<Runtime>, commands: Receiver<Command>) {
                 collect(&runtime, &mut previous_finished, &mut losses);
             }
         }
-        // Manual collection resets the periodic delay. Missed wall-clock periods
-        // are never replayed as invented empty windows.
-        next = interval.map(|duration| Instant::now() + duration);
+        // Re-align after both periodic and manual collections. Skip boundaries
+        // crossed during collection instead of replaying missed windows.
+        next = next_deadline();
     }
 }
 

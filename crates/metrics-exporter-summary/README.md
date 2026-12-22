@@ -21,7 +21,7 @@ Run the HTTP server example with:
 ```sh
 cargo run -p metrics-exporter-summary --example server
 curl http://127.0.0.1:3000/work
-# After the first two-second collection:
+# After the next whole second:
 curl http://127.0.0.1:3000/metrics
 curl http://127.0.0.1:3000/diagnostics
 ```

@@ -39,8 +39,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
 
     let config = Config {
-        // Two seconds makes the demo easy to observe; the library default is 10s.
-        collect_interval: Some(Duration::from_secs(2)),
         max_series: 1_000,
         // Capacity for up to 200 recording threads × 1,000 histogram series.
         // This is an admission limit; the example itself uses four Tokio workers.

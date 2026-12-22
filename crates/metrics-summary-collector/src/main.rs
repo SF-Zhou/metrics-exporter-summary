@@ -59,7 +59,7 @@ impl Default for SelfMetricsConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            interval_ms: 10_000,
+            interval_ms: 1_000,
             instance: "collector".into(),
         }
     }
@@ -265,6 +265,7 @@ mod tests {
         for text in ["", "[self_metrics]", "[self_metrics]\ninterval_ms = 1000"] {
             let config: FileConfig = toml::from_str(text).unwrap();
             assert!(!config.self_metrics.enabled);
+            assert_eq!(config.self_metrics.interval_ms, 1_000);
         }
     }
 }

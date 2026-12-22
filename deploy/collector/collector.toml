@@ -15,7 +15,7 @@ shutdown_timeout_ms = 30000
 [self_metrics]
 enabled = false
 # At least one second. ClickHouse stores whole-second timestamps.
-interval_ms = 10000
+interval_ms = 1000
 instance = "collector"
 
 [collector]
