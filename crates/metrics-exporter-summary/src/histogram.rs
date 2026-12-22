@@ -17,7 +17,7 @@ use tdigest::TDigest;
 use uuid::Uuid;
 
 const PAGE_SIZE: usize = 64;
-const MAX_EXACT_DIGEST_COUNT: u64 = 1 << 53;
+pub(crate) const MAX_EXACT_DIGEST_COUNT: u64 = 1 << 53;
 thread_local! { static THREAD_STATE: RefCell<ThreadState> = RefCell::default(); }
 
 // TLS never owns pages or shard storage. Even a long-lived, idle thread cannot
@@ -41,7 +41,7 @@ pub(crate) struct Producer {
     directory: Mutex<Directory>,
 }
 
-type Page = [Option<Box<Shard>>; PAGE_SIZE];
+type Page = [Option<Box<Accumulator>>; PAGE_SIZE];
 
 #[derive(Default)]
 struct Directory {
@@ -50,11 +50,6 @@ struct Directory {
     // the back, beyond the prefix that the sampler is currently draining.
     active: VecDeque<usize>,
     len: usize,
-}
-
-struct Shard {
-    series: Arc<Series>,
-    state: Accumulator,
 }
 
 impl Directory {
@@ -72,26 +67,23 @@ impl Directory {
             add(&shared.diagnostics.shards_rejected, 1);
             return None;
         }
-        let index = handle.series.histogram_index;
+        let index = handle.series.histogram_index.expect("histogram handle");
         let page = index / PAGE_SIZE;
         if self.pages.len() <= page {
             self.pages.resize_with(page + 1, || None);
         }
         let slots = self.pages[page].get_or_insert_with(|| Box::new(std::array::from_fn(|_| None)));
-        slots[index % PAGE_SIZE] = Some(Box::new(Shard {
-            series: handle.series.clone(),
-            state: Accumulator::new(shared.config.digest_compression),
-        }));
+        slots[index % PAGE_SIZE] = Some(Box::default());
         self.len += 1;
         Some(())
     }
 
-    fn get(&mut self, index: usize) -> Option<&mut Shard> {
+    fn get(&mut self, index: usize) -> Option<&mut Accumulator> {
         self.pages.get_mut(index / PAGE_SIZE)?.as_mut()?[index % PAGE_SIZE].as_deref_mut()
     }
 
     fn activate(&mut self, handle: &HistogramHandle) -> Option<&mut Accumulator> {
-        let index = handle.series.histogram_index;
+        let index = handle.series.histogram_index.expect("histogram handle");
         if self.get(index).is_none() {
             self.insert(handle)?;
         }
@@ -99,10 +91,10 @@ impl Directory {
         let shard = pages[index / PAGE_SIZE].as_mut().unwrap()[index % PAGE_SIZE]
             .as_mut()
             .unwrap();
-        if shard.state.count == 0 {
+        if shard.count == 0 {
             active.push_back(index);
         }
-        Some(&mut shard.state)
+        Some(shard)
     }
 }
 
@@ -113,11 +105,7 @@ impl Producer {
 
     /// Drain just the active prefix, yielding the lock between chunks. An exit
     /// *after* we freeze this prefix must leave the producer for the next scan.
-    pub fn drain(
-        &self,
-        compression: usize,
-        out: &mut Vec<(Arc<Series>, Accumulator)>,
-    ) -> Option<usize> {
+    pub fn drain(&self, out: &mut Vec<(usize, Accumulator)>) -> Option<usize> {
         let (mut remaining, retired) = {
             let dir = self.directory.lock();
             let ended = self.ended.load(Ordering::Acquire);
@@ -129,9 +117,8 @@ impl Producer {
             let chunk = remaining.min(32);
             for _ in 0..chunk {
                 let index = dir.active.pop_front().unwrap();
-                let shard = dir.get(index).unwrap();
-                let old = std::mem::replace(&mut shard.state, Accumulator::new(compression));
-                out.push((shard.series.clone(), old));
+                let state = std::mem::take(dir.get(index).unwrap());
+                out.push((index, state));
             }
             remaining -= chunk;
         }
@@ -142,30 +129,33 @@ impl Producer {
 pub(crate) struct Accumulator {
     pub count: u64,
     pub sum: f64,
-    pub min: Option<f64>,
-    pub max: Option<f64>,
-    pub digest: TDigest,
-    pending: Vec<f64>,
+    pub min: f64,
+    pub max: f64,
+    // Sparse shards never allocate a digest. The sampler can compress their
+    // tails together instead of constructing a digest per producer.
+    pub digest: Option<Box<TDigest>>,
+    pub pending: Vec<f64>,
 }
-impl Accumulator {
-    pub fn new(compression: usize) -> Self {
+
+impl Default for Accumulator {
+    fn default() -> Self {
         Self {
             count: 0,
             sum: 0.0,
-            min: None,
-            max: None,
-            digest: TDigest::new_with_size(compression),
+            min: f64::INFINITY,
+            max: f64::NEG_INFINITY,
+            digest: None,
             pending: Vec::new(),
         }
     }
-    pub fn compress(&mut self) {
-        if !self.pending.is_empty() {
-            // Only this external buffer is used; never call the library's buffered
-            // push API. Both source statistics and digest stay in the same epoch.
-            self.digest = self
-                .digest
-                .merge_unsorted(std::mem::take(&mut self.pending));
-        }
+}
+
+impl Accumulator {
+    fn compress(&mut self, compression: usize) {
+        let digest = self
+            .digest
+            .get_or_insert_with(|| Box::new(TDigest::new_with_size(compression)));
+        **digest = digest.merge_unsorted(std::mem::take(&mut self.pending));
     }
 }
 
@@ -261,10 +251,10 @@ impl HistogramFn for HistogramHandle {
         state.pending.push(value);
         state.count += 1;
         state.sum = sum;
-        state.min = Some(state.min.map_or(value, |m| m.min(value)));
-        state.max = Some(state.max.map_or(value, |m| m.max(value)));
+        state.min = state.min.min(value);
+        state.max = state.max.max(value);
         if state.pending.len() >= self.shared.config.buffer_capacity {
-            state.compress();
+            state.compress(self.shared.config.digest_compression);
         }
         self.shared
             .diagnostics
