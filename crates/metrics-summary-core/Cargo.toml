@@ -12,8 +12,13 @@ documentation = "https://docs.rs/metrics-summary-core"
 
 [package.metadata.docs.rs]
 all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[features]
+recorder = ["dep:foldhash"]
 
 [dependencies]
+foldhash = { workspace = true, optional = true }
 serde = { workspace = true, features = ["rc"] }
 uuid.workspace = true
 hostname.workspace = true

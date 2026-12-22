@@ -271,7 +271,9 @@ fn collect(runtime: &Runtime, previous_finished: &mut Instant, losses: &mut Loss
         rows,
     }));
     add(&shared.diagnostics.collected_batches, 1);
-    if batch.validate(&shared.config.validation).is_err()
+    if batch
+        .validate_for_recorder(&shared.config.validation)
+        .is_err()
         || !runtime.queue.push_batch(shared, batch.clone(), born)
     {
         losses.drop_batch(&batch);

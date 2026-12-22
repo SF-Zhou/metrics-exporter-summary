@@ -5,6 +5,9 @@
 //! version implemented by this recorder; cache its metric handles after installing
 //! the recorder with [`SummaryRecorder::install`].
 //!
+//! The local registry and sampler always use foldhash. Use trusted metric
+//! names and bounded label values, such as route templates for HTTP requests.
+//!
 //! # Quick start
 //!
 //! Add the recorder and a sink to your application's dependencies:

@@ -8,6 +8,7 @@ use crate::{
     scalar::{Scalar, ScalarHandle},
     Config,
 };
+use foldhash::HashMap;
 use hashbrown::{hash_table::Entry, HashTable};
 use metrics::{
     Counter, Gauge, Histogram, Key, KeyName, Label, Metadata, Recorder, SharedString, Unit,
@@ -19,7 +20,7 @@ use metrics_summary_core::{
 use parking_lot::{Mutex, RwLock};
 use std::{
     cell::Cell,
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet},
     sync::{
         atomic::{AtomicU8, Ordering},
         Arc, Weak,

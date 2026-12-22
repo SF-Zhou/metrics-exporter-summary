@@ -14,13 +14,14 @@ documentation = "https://docs.rs/metrics-exporter-summary"
 all-features = true
 
 [dependencies]
-metrics-summary-core.workspace = true
+metrics-summary-core = { workspace = true, features = ["recorder"] }
 metrics.workspace = true
 tdigest.workspace = true
 parking_lot.workspace = true
 crossbeam-channel.workspace = true
 uuid.workspace = true
 hashbrown.workspace = true
+foldhash.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
