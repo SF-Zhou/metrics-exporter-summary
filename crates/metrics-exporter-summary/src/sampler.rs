@@ -1,13 +1,13 @@
 use crate::{
     control::{Command, ControlError, Runtime},
     diagnostics::{add, duration_ns},
-    registry::{Series, CLOSED},
+    histogram::{Accumulator, MAX_EXACT_DIGEST_COUNT},
+    registry::CLOSED,
     writer::{record_drop, Losses, Work},
 };
 use crossbeam_channel::{Receiver, RecvTimeoutError};
 use metrics_summary_core::{Batch, BatchId, MetricValue, Row, MODEL_VERSION};
 use std::{
-    collections::BTreeMap,
     sync::{atomic::Ordering, Arc},
     time::Instant,
 };
@@ -95,14 +95,68 @@ pub(crate) fn run(runtime: Arc<Runtime>, commands: Receiver<Command>) {
     }
 }
 
-struct Aggregate {
-    series: Arc<Series>,
-    count: u64,
-    sum: f64,
-    min: f64,
-    max: f64,
-    digests: Vec<TDigest>,
-    invalid: bool,
+// Bound raw scratch space per series. A single larger tail already has its
+// own allocation and can be compressed directly, without a second copy.
+const TAIL_CHUNK: usize = 4096;
+
+fn summarize(shards: Vec<Accumulator>, compression: usize) -> Result<MetricValue, u64> {
+    let count = shards
+        .iter()
+        .fold(0u64, |n, shard| n.saturating_add(shard.count));
+    if count > MAX_EXACT_DIGEST_COUNT {
+        return Err(count);
+    }
+    let mut sum = 0.;
+    let mut min = f64::INFINITY;
+    let mut max = f64::NEG_INFINITY;
+    let mut digests = Vec::new();
+    let mut tail = Vec::new();
+    let compress = |values| TDigest::new_with_size(compression).merge_unsorted(values);
+    for shard in shards {
+        sum += shard.sum;
+        if !sum.is_finite() {
+            return Err(count);
+        }
+        min = min.min(shard.min);
+        max = max.max(shard.max);
+        if let Some(digest) = shard.digest {
+            digests.push(if shard.pending.is_empty() {
+                *digest
+            } else {
+                digest.merge_unsorted(shard.pending)
+            });
+        } else {
+            if !tail.is_empty() && tail.len() + shard.pending.len() > TAIL_CHUNK {
+                digests.push(compress(std::mem::take(&mut tail)));
+            }
+            if tail.is_empty() {
+                tail = shard.pending;
+            } else {
+                tail.extend_from_slice(&shard.pending);
+            }
+        }
+    }
+    if !tail.is_empty() {
+        digests.push(compress(tail));
+    }
+    let mut digest = if digests.len() == 1 {
+        digests.pop().unwrap()
+    } else {
+        TDigest::merge_digests(digests)
+    };
+    digest.flush();
+    let value = MetricValue::HistogramSummary {
+        count,
+        sum,
+        min,
+        p50: digest.estimate_quantile(0.5).ok_or(count)?,
+        p90: digest.estimate_quantile(0.9).ok_or(count)?,
+        p95: digest.estimate_quantile(0.95).ok_or(count)?,
+        p99: digest.estimate_quantile(0.99).ok_or(count)?,
+        max,
+    };
+    value.validate().map_err(|_| count)?;
+    Ok(value)
 }
 
 fn collect(runtime: &Runtime, previous_finished: &mut Instant, losses: &mut Losses) -> BatchId {
@@ -118,11 +172,20 @@ fn collect(runtime: &Runtime, previous_finished: &mut Instant, losses: &mut Loss
         )
     };
     producers.sort_unstable_by_key(|producer| producer.id);
+    // Group directly by dense histogram index, preserving producer order.
+    // Grow buckets outside the producer lock. Reuse one scratch vector.
+    let mut windows: Vec<Vec<Accumulator>> = Vec::new();
     let mut swapped = Vec::new();
     let mut retired = Vec::new();
     for producer in &producers {
-        if let Some(len) = producer.drain(shared.config.digest_compression, &mut swapped) {
+        if let Some(len) = producer.drain(&mut swapped) {
             retired.push((producer.id, len));
+        }
+        for (index, state) in swapped.drain(..) {
+            if index >= windows.len() {
+                windows.resize_with(index + 1, Vec::new);
+            }
+            windows[index].push(state);
         }
     }
     // Take the series snapshot after the producer scans so it covers even
@@ -146,71 +209,25 @@ fn collect(runtime: &Runtime, previous_finished: &mut Instant, losses: &mut Loss
             rows.push(series.row(value));
         }
     }
-    let mut aggregates: BTreeMap<u64, Aggregate> = BTreeMap::new();
-    for (series, mut state) in swapped {
-        state.compress();
-        let aggregate = aggregates.entry(series.id).or_insert_with(|| Aggregate {
-            series,
-            count: 0,
-            sum: 0.0,
-            min: f64::INFINITY,
-            max: f64::NEG_INFINITY,
-            digests: Vec::new(),
-            invalid: false,
-        });
-        aggregate.count = match aggregate.count.checked_add(state.count) {
-            Some(count) => count,
-            None => {
-                aggregate.invalid = true;
-                u64::MAX
-            }
+    for series in &series {
+        let Some(shards) = series
+            .histogram_index
+            .and_then(|index| windows.get_mut(index))
+        else {
+            continue;
         };
-        aggregate.sum += state.sum;
-        aggregate.invalid |= !aggregate.sum.is_finite() || aggregate.count > (1 << 53);
-        aggregate.min = aggregate.min.min(state.min.unwrap_or(f64::INFINITY));
-        aggregate.max = aggregate.max.max(state.max.unwrap_or(f64::NEG_INFINITY));
-        aggregate.digests.push(state.digest);
-    }
-    for (_, aggregate) in aggregates {
-        let value = if aggregate.invalid {
-            None
-        } else {
-            let mut digest = TDigest::merge_digests(aggregate.digests);
-            digest.flush();
-            let quantiles = (
-                digest.estimate_quantile(0.5),
-                digest.estimate_quantile(0.9),
-                digest.estimate_quantile(0.95),
-                digest.estimate_quantile(0.99),
-            );
-            match quantiles {
-                (Some(p50), Some(p90), Some(p95), Some(p99)) => {
-                    let value = MetricValue::HistogramSummary {
-                        count: aggregate.count,
-                        sum: aggregate.sum,
-                        min: aggregate.min,
-                        p50,
-                        p90,
-                        p95,
-                        p99,
-                        max: aggregate.max,
-                    };
-                    value.validate().ok().map(|()| value)
-                }
-                _ => None,
+        if shards.is_empty() {
+            continue;
+        }
+        match summarize(std::mem::take(shards), shared.config.digest_compression) {
+            Ok(value) => rows.push(series.row(value)),
+            Err(count) => {
+                losses.rows = losses.rows.saturating_add(1);
+                losses.samples = losses.samples.saturating_add(count);
+                add(&shared.diagnostics.dropped_rows, 1);
+                add(&shared.diagnostics.dropped_histogram_samples, count);
+                add(&shared.diagnostics.arithmetic_overflows, 1);
             }
-        };
-        if let Some(value) = value {
-            rows.push(aggregate.series.row(value));
-        } else {
-            losses.rows = losses.rows.saturating_add(1);
-            losses.samples = losses.samples.saturating_add(aggregate.count);
-            add(&shared.diagnostics.dropped_rows, 1);
-            add(
-                &shared.diagnostics.dropped_histogram_samples,
-                aggregate.count,
-            );
-            add(&shared.diagnostics.arithmetic_overflows, 1);
         }
     }
     rows.sort_unstable_by_key(|row| row.metric_id);

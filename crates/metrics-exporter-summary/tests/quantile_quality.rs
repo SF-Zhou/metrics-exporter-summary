@@ -247,3 +247,80 @@ fn weighted_record_many_matches_explicit_observations() {
     assert_eq!(batch.rows.len(), 2);
     assert_eq!(batch.rows[0].value, batch.rows[1].value);
 }
+
+#[test]
+fn sparse_tails_cross_chunks_and_mix_with_compressed_producers() {
+    const PRODUCERS: usize = 200;
+    const SAMPLES: usize = PRODUCERS * 23;
+    let (sink, reader) = MemorySink::new(Retention::default()).unwrap();
+    let (recorder, control) = Builder::for_service("quality", "sparse")
+        .unwrap()
+        .config(Config {
+            collect_interval: None,
+            ..Default::default()
+        })
+        .build(sink)
+        .unwrap();
+    let (ties, tails, mixed) = metrics::with_local_recorder(&recorder, || {
+        (
+            metrics::histogram!("repeated"),
+            metrics::histogram!("long_tail"),
+            metrics::histogram!("mixed"),
+        )
+    });
+    let tail = |i: usize| -((i + 1) as f64 / (SAMPLES + 1) as f64).ln();
+    // Limit simultaneous OS threads on CI. The sampler still sees 200
+    // producers with 23 points each, straddling the 4,096-point chunk.
+    for start in (0..PRODUCERS).step_by(8) {
+        thread::scope(|scope| {
+            for lane in start..start + 8 {
+                let (ties, tails, mixed) = (&ties, &tails, &mixed);
+                scope.spawn(move || {
+                    for n in 0..23 {
+                        ties.record(n as f64);
+                        let value = tail(lane + n * PRODUCERS);
+                        tails.record(value);
+                        mixed.record(value);
+                    }
+                });
+            }
+        });
+    }
+    for i in 0..SAMPLES {
+        mixed.record(tail(i));
+    }
+    let report = control.shutdown(Duration::from_secs(10)).unwrap();
+    assert!(report.is_success());
+    let batch = reader.get(report.target).unwrap();
+    assert_eq!(batch.rows.len(), 3);
+    for row in &batch.rows {
+        let name: &str = &row.name;
+        let mut sorted: Vec<f64> = match name {
+            "repeated" => (0..SAMPLES).map(|n| (n % 23) as f64).collect(),
+            "long_tail" => (0..SAMPLES).map(tail).collect(),
+            "mixed" => (0..SAMPLES).flat_map(|i| [tail(i); 2]).collect(),
+            _ => unreachable!(),
+        };
+        sorted.sort_by(f64::total_cmp);
+        let MetricValue::HistogramSummary {
+            count,
+            sum,
+            min,
+            max,
+            p50,
+            p90,
+            p95,
+            p99,
+        } = row.value
+        else {
+            panic!("expected histogram")
+        };
+        assert_eq!(count, sorted.len() as u64);
+        assert_eq!(min, sorted[0]);
+        assert_eq!(max, *sorted.last().unwrap());
+        assert!((sum - sorted.iter().sum::<f64>()).abs() <= sum * 1e-12);
+        for (q, estimate) in [(0.5, p50), (0.9, p90), (0.95, p95), (0.99, p99)] {
+            check_quantile(name, "sparse", &sorted, q, estimate);
+        }
+    }
+}

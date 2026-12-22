@@ -219,7 +219,7 @@ pub(crate) struct Description {
 pub(crate) struct Series {
     pub id: u64,
     // Zero-based, dense among histograms only. Unused for scalar series.
-    pub histogram_index: usize,
+    pub histogram_index: Option<usize>,
     name: String,
     labels: BTreeMap<String, String>,
     description: Arc<RwLock<Description>>,
@@ -541,10 +541,11 @@ impl SummaryRecorder {
                     .get_or_insert_with(|| unit.to_owned());
             }
             registry.next_metric_id += 1;
-            let histogram_index = registry.next_histogram_index;
-            if identity.distribution {
+            let histogram_index = identity.distribution.then(|| {
+                let index = registry.next_histogram_index;
                 registry.next_histogram_index += 1;
-            }
+                index
+            });
             let series = Arc::new(Series {
                 histogram_index,
                 id: registry.next_metric_id,
