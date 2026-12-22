@@ -14,6 +14,9 @@ use std::{
     time::{Duration, Instant},
 };
 use uuid::Uuid;
+#[cfg(all(unix, feature = "self-metrics"))]
+#[path = "support/collector_process.rs"]
+mod collector_process;
 #[path = "support/tls_proxy.rs"]
 mod tls_proxy;
 
@@ -65,9 +68,7 @@ fn remote(endpoint: Endpoint, policy: AckPolicy) -> RemoteSink {
     RemoteSink::new(config).unwrap()
 }
 
-#[test]
-#[ignore = "requires METRICS_CLICKHOUSE_URL and disposable ClickHouse 26.8.6.5"]
-fn recorder_http_tcp_both_ack_policies_and_retry_identity_reach_real_clickhouse() {
+fn setup_database() -> Database {
     let tls_ca_pem = std::env::var_os("METRICS_CLICKHOUSE_CA_FILE")
         .map(metrics_summary_sink_clickhouse::read_ca_bundle)
         .transpose()
@@ -104,6 +105,13 @@ fn recorder_http_tcp_both_ack_policies_and_retry_identity_reach_real_clickhouse(
     for statement in ddl.split(';').filter(|s| !s.trim().is_empty()) {
         database.query(statement);
     }
+    database
+}
+
+#[test]
+#[ignore = "requires METRICS_CLICKHOUSE_URL and disposable ClickHouse 26.8.6.5"]
+fn recorder_http_tcp_both_ack_policies_and_retry_identity_reach_real_clickhouse() {
+    let database = setup_database();
     let collector = Collector::new(
         CollectorConfig {
             group_max_delay_ms: 5,
@@ -373,4 +381,131 @@ fn recorder_http_tcp_both_ack_policies_and_retry_identity_reach_real_clickhouse(
         "4"
     );
     println!("Real recorder -> HTTP/TCP -> collector -> ClickHouse counters/distributions verified interval increments, repeated integer gauges, min/p95, both ACK policies, host labels, live collector-cache suppression and visible repeated storage inserts");
+}
+
+#[cfg(all(unix, feature = "self-metrics"))]
+#[test]
+#[ignore = "requires METRICS_CLICKHOUSE_URL and disposable ClickHouse 26.8.6.5"]
+fn collector_exports_self_metrics_directly_and_flushes_on_shutdown() {
+    use collector_process::{Process, TOKEN};
+    use std::net::{TcpListener, TcpStream};
+
+    fn until(mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for collector");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    let database = setup_database();
+    let db = &database.config;
+    let http_port = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tcp_port = TcpListener::bind("127.0.0.1:0").unwrap();
+    let http = http_port.local_addr().unwrap();
+    let tcp = tcp_port.local_addr().unwrap();
+    let mut config = toml::toml! {
+        http_listen = (http.to_string())
+        tcp_listen = (tcp.to_string())
+        [self_metrics]
+        enabled = true
+        interval_ms = 200
+        instance = "self-test"
+        [clickhouse]
+        async_insert = true
+        endpoint = (db.endpoint.as_str())
+        database = (db.database.as_str())
+    };
+    let backend = config["clickhouse"].as_table_mut().unwrap();
+    if let Some(username) = &db.username {
+        backend.insert("username".into(), username.clone().into());
+    }
+    if let Ok(path) = std::env::var("METRICS_CLICKHOUSE_CA_FILE") {
+        backend.insert("ca_file".into(), path.into());
+    }
+    drop((http_port, tcp_port));
+    let mut process = Process::launch(&toml::to_string(&config).unwrap(), db.password.as_deref());
+    until(|| TcpStream::connect(tcp).is_ok());
+
+    // Deliver the same identity on both transports. Only the first submission
+    // should result in a writer group, even after periodic monitoring uploads.
+    let batch = Arc::new(Batch::from(metrics_summary_core::BatchData {
+        model_version: MODEL_VERSION,
+        id: BatchId {
+            source_session_id: Uuid::new_v4(),
+            sequence: 1,
+        },
+        source: Source::new("client", "client-1").unwrap(),
+        timestamp: database
+            .query("SELECT toUnixTimestamp(now())")
+            .trim()
+            .parse::<i64>()
+            .unwrap()
+            * 1_000_000_000,
+        duration_ns: 1_000_000_000,
+        rows: vec![Row {
+            metric_id: 1,
+            name: "client.requests".into(),
+            labels: Default::default(),
+            unit: None,
+            value: MetricValue::CounterDelta { delta_value: 1 },
+        }],
+    }));
+    let policy = AckPolicy::ClickHouseConfirmed;
+    let bytes = metrics_summary_protocol::encode_request(&batch, policy, &Default::default())
+        .unwrap()
+        .len();
+    for endpoint in [
+        Endpoint::Http(format!("http://{http}/v1/batches")),
+        Endpoint::Tcp(tcp),
+    ] {
+        remote(endpoint, policy)
+            .write(batch.clone(), Instant::now() + Duration::from_secs(10))
+            .unwrap();
+    }
+
+    let counter = |name: &str| {
+        let sql = format!(
+            "SELECT sum(val) FROM {}.counters \
+             WHERE instance='self-test' AND metricName='collector.{name}'",
+            db.database
+        );
+        database.query(&sql).trim().parse::<usize>().unwrap()
+    };
+    until(|| counter("requests") >= 2);
+    let diagnostics: serde_json::Value = database
+        .client
+        .get(format!("http://{http}/diagnostics"))
+        .bearer_auth(TOKEN)
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(diagnostics["accepted_batches"], 1);
+    assert_eq!(diagnostics["duplicate_requests"], 1);
+    assert_eq!(diagnostics["inserted_groups"], 1);
+    assert_eq!(counter("closing"), 0);
+
+    process.terminate();
+    until(|| process.child.try_wait().unwrap().is_some());
+    assert!(process.child.try_wait().unwrap().unwrap().success());
+    assert!(counter("closing") >= 1);
+    assert_eq!(counter("requests"), 2);
+    assert_eq!(counter("received_bytes"), 2 * bytes);
+    assert_eq!(counter("accepted_batches"), 1);
+    assert_eq!(counter("duplicate_requests"), 1);
+    for (name, expected) in [
+        ("request_duration_ns", "2"),
+        ("write_duration_ns", "1"),
+        ("group_batches", "1"),
+        ("group_rows", "1"),
+        ("group_wait_ns", "1"),
+    ] {
+        let sql = format!(
+            "SELECT sum(count) FROM {}.distributions \
+             WHERE instance='self-test' AND metricName='collector.{name}'",
+            db.database
+        );
+        assert_eq!(database.query(&sql).trim(), expected, "{name}");
+    }
 }

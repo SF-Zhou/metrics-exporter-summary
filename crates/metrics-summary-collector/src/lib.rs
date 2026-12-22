@@ -8,15 +8,18 @@
 //!
 //! # Features and deployment
 //!
-//! | Feature | Default | Listener |
+//! | Feature | Default | Capability |
 //! | --- | --- | --- |
 //! | `http` | Yes | `Collector::serve_http`, MessagePack `POST /v1/batches` |
 //! | `tcp` | No | `Collector::serve_tcp`, authenticated framed MessagePack |
+//! | `self-metrics` | Yes | `Collector::bind_self_metrics` and opt-in service telemetry |
 //!
 //! Enable `features = ["tcp"]` for both transports, or additionally set
-//! `default-features = false` for TCP only. Without either feature, the library
+//! `default-features = false` for TCP only. Without either transport, the library
 //! still supports direct [`Collector::submit`] calls and custom [`GroupWriter`]s.
 //! The included binary requires at least one explicitly configured listener.
+//! Set `enabled = true` in `[self_metrics]` to export collector metrics to
+//! ClickHouse independently of the ingestion queue.
 //!
 //! Both listeners accept the configured bind address and serve plaintext.
 //! TLS is a deployment option: use an HTTPS proxy or authenticated TLS tunnel
@@ -107,6 +110,8 @@ use tokio::sync::{watch, Semaphore};
 
 #[cfg(feature = "http")]
 mod http;
+#[cfg(feature = "self-metrics")]
+mod self_metrics;
 #[cfg(feature = "tcp")]
 mod tcp;
 
@@ -460,6 +465,8 @@ struct Shared {
     state: Mutex<State>,
     wake: Condvar,
     counters: Counters,
+    #[cfg(feature = "self-metrics")]
+    metrics: std::sync::OnceLock<Box<self_metrics::Metrics>>,
     waiters: Arc<Semaphore>,
     #[cfg(any(feature = "http", feature = "tcp"))]
     requests: Arc<Semaphore>,
@@ -603,6 +610,8 @@ impl Collector {
             }),
             wake: Condvar::new(),
             counters: Counters::default(),
+            #[cfg(feature = "self-metrics")]
+            metrics: std::sync::OnceLock::new(),
             waiters: Arc::new(Semaphore::new(config.max_requests)),
             #[cfg(any(feature = "http", feature = "tcp"))]
             requests: Arc::new(Semaphore::new(config.max_requests)),
@@ -689,6 +698,37 @@ impl Collector {
             _ => false,
         }
     }
+
+    // Both transports count complete payloads, including malformed MessagePack.
+    // Release the receive buffer before waiting for a confirmed ACK.
+    #[cfg(any(feature = "http", feature = "tcp"))]
+    async fn receive(
+        &self,
+        body: impl AsRef<[u8]>,
+        deadline: Instant,
+    ) -> metrics_summary_protocol::wire::Ack {
+        #[cfg(feature = "self-metrics")]
+        let _timer = self
+            .shared()
+            .metrics
+            .get()
+            .map(|m| m.request(body.as_ref().len()));
+        let decoded = metrics_summary_protocol::decode_request(
+            body.as_ref(),
+            &self.config().protocol_limits(),
+        );
+        drop(body);
+        match decoded {
+            Ok((batch, policy)) => self.submit(batch, policy, deadline).await,
+            Err(error) => self.reject(
+                None,
+                AckPolicy::Enqueued,
+                Status::Invalid,
+                &error.to_string(),
+            ),
+        }
+    }
+
     fn reject(
         &self,
         id: Option<BatchId>,
@@ -957,7 +997,7 @@ impl Collector {
 }
 fn worker(shared: &Arc<Shared>, writer: &mut dyn GroupWriter) {
     loop {
-        let group = {
+        let (group, rows) = {
             let mut state = shared.state.lock().unwrap();
             while state.queue.is_empty() && !state.closing {
                 state = shared.wake.wait(state).unwrap();
@@ -1001,6 +1041,9 @@ fn worker(shared: &Arc<Shared>, writer: &mut dyn GroupWriter) {
                     .unwrap()
                     .0;
             }
+            // A different writer may have taken the original head while we waited.
+            #[cfg(feature = "self-metrics")]
+            let first = state.queue.front().map(|item| item.accepted_at);
             let mut group = Vec::new();
             let mut rows = 0usize;
             let mut bytes = 0usize;
@@ -1022,11 +1065,16 @@ fn worker(shared: &Arc<Shared>, writer: &mut dyn GroupWriter) {
                 encoded += item.prepared.encoded_bytes();
                 group.push(item.prepared);
             }
-            group
+            drop(state);
+            if group.is_empty() {
+                continue;
+            }
+            #[cfg(feature = "self-metrics")]
+            if let (Some(metrics), Some(accepted)) = (shared.metrics.get(), first) {
+                metrics.group(group.len(), rows, accepted.elapsed());
+            }
+            (group, rows)
         };
-        if group.is_empty() {
-            continue;
-        }
         let retry_until = Instant::now() + Duration::from_millis(shared.config.retry_deadline_ms);
         let mut attempt = 0;
         let mut unknown = false;
@@ -1055,6 +1103,8 @@ fn worker(shared: &Arc<Shared>, writer: &mut dyn GroupWriter) {
             }
             attempt += 1;
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                #[cfg(feature = "self-metrics")]
+                let _timer = shared.metrics.get().map(|m| m.write());
                 writer.write_group(
                     &group,
                     deadline.min(
@@ -1138,10 +1188,10 @@ fn worker(shared: &Arc<Shared>, writer: &mut dyn GroupWriter) {
         let success = matches!(completion, Completion::Written);
         if success {
             shared.counters.groups.fetch_add(1, Ordering::Relaxed);
-            shared.counters.rows.fetch_add(
-                group.iter().map(|b| b.batch().rows.len() as u64).sum(),
-                Ordering::Relaxed,
-            );
+            shared
+                .counters
+                .rows
+                .fetch_add(rows as u64, Ordering::Relaxed);
         }
         let mut state = shared.state.lock().unwrap();
         if success {

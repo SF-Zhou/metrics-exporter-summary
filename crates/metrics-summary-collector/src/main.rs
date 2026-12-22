@@ -1,3 +1,6 @@
+#[cfg(feature = "self-metrics")]
+mod reporting;
+
 use clap::Parser;
 use metrics_summary_collector::{Collector, CollectorConfig, GroupWriter};
 use metrics_summary_sink_clickhouse::{ClickHouseBatchWriter, ClickHouseConfig};
@@ -30,6 +33,7 @@ struct FileConfig {
     shutdown_timeout_ms: u64,
     collector: CollectorConfig,
     clickhouse: DatabaseConfig,
+    self_metrics: SelfMetricsConfig,
 }
 impl Default for FileConfig {
     fn default() -> Self {
@@ -40,6 +44,23 @@ impl Default for FileConfig {
             shutdown_timeout_ms: 30_000,
             collector: CollectorConfig::default(),
             clickhouse: DatabaseConfig::default(),
+            self_metrics: SelfMetricsConfig::default(),
+        }
+    }
+}
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct SelfMetricsConfig {
+    enabled: bool,
+    interval_ms: u64,
+    instance: String,
+}
+impl Default for SelfMetricsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval_ms: 10_000,
+            instance: "collector".into(),
         }
     }
 }
@@ -68,6 +89,15 @@ impl Default for DatabaseConfig {
 impl FileConfig {
     fn validate(&self) -> Result<(), Box<dyn std::error::Error>> {
         self.collector.validate()?;
+        if self.self_metrics.enabled {
+            if !cfg!(feature = "self-metrics") {
+                return Err("rebuild with feature self-metrics to enable self-monitoring".into());
+            }
+            if !(1..=86_400_000).contains(&self.self_metrics.interval_ms) {
+                return Err("self_metrics.interval_ms must be in 1..=86400000".into());
+            }
+            metrics_summary_core::Source::new(env!("CARGO_PKG_NAME"), &self.self_metrics.instance)?;
+        }
         if self.write_concurrency == 0
             || self.write_concurrency > 64
             || self.shutdown_timeout_ms == 0
@@ -158,6 +188,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .collect::<Result<Vec<_>, _>>()?;
     let collector = Collector::new(config.collector.clone(), token, writers)?;
+    let self_metrics_enabled = config.self_metrics.enabled;
+    #[cfg(feature = "self-metrics")]
+    let reporter = if self_metrics_enabled {
+        Some(reporting::Reporter::start(
+            &collector,
+            config.self_metrics,
+            database,
+        )?)
+    } else {
+        None
+    };
     let (tx, _rx) = watch::channel(false);
     let mut servers: tokio::task::JoinSet<std::io::Result<()>> = tokio::task::JoinSet::new();
     #[cfg(feature = "http")]
@@ -174,9 +215,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let rx = _rx.clone();
         servers.spawn(async move { collector.serve_tcp(listener, stopped(rx)).await });
     }
-    tracing::info!(
-        "collector listening; diagnostics at /diagnostics require bearer authentication"
-    );
+    tracing::info!(self_metrics = self_metrics_enabled, "collector listening");
     let listener_failed = tokio::select! {_ = signal()=>false,result=servers.join_next()=>{tracing::error!(?result,"collector listener stopped");true}};
     tx.send_replace(true);
     let shutdown_deadline = Instant::now() + Duration::from_millis(config.shutdown_timeout_ms);
@@ -189,6 +228,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .await;
     servers.abort_all();
     while servers.join_next().await.is_some() {}
+    #[cfg(feature = "self-metrics")]
+    if let Some(reporter) = reporter {
+        reporter.finish(shutdown_deadline).await;
+    }
     tracing::info!(report=%serde_json::to_string(&report)?,"collector shutdown");
     if listener_failed {
         return Err("collector listener failed".into());
@@ -215,5 +258,13 @@ mod tests {
         let http: FileConfig = toml::from_str("http_listen = \"127.0.0.1:9091\"").unwrap();
         assert!(http.tcp_listen.is_none());
         assert_eq!(http.http_listen, Some("127.0.0.1:9091".parse().unwrap()));
+    }
+
+    #[test]
+    fn self_metrics_require_explicit_opt_in() {
+        for text in ["", "[self_metrics]", "[self_metrics]\ninterval_ms = 1000"] {
+            let config: FileConfig = toml::from_str(text).unwrap();
+            assert!(!config.self_metrics.enabled);
+        }
     }
 }

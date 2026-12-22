@@ -181,21 +181,7 @@ async fn ingest(State(collector): State<Collector>, request: Request) -> Respons
         }
         Err(_) => return (StatusCode::REQUEST_TIMEOUT, "body receive timeout").into_response(),
     };
-    let decoded =
-        metrics_summary_protocol::decode_request(&body, &collector.config().protocol_limits());
-    drop(body);
-    let (batch, policy) = match decoded {
-        Ok(v) => v,
-        Err(e) => {
-            return reply(collector.reject(
-                None,
-                AckPolicy::Enqueued,
-                Status::Invalid,
-                &e.to_string(),
-            ))
-        }
-    };
-    reply(collector.submit(batch, policy, deadline).await)
+    reply(collector.receive(body, deadline).await)
 }
 async fn health() -> Response {
     (StatusCode::OK, "ok").into_response()

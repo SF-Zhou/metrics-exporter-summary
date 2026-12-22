@@ -144,7 +144,7 @@ Counter 和 Gauge 不经过 t-digest，sampler 读取它们的逻辑状态并放
 | `metrics-summary-sink-clickhouse` | 共享行映射、组写入器、ClickHouseSink、建表及查询模板 | core、ClickHouse 客户端依赖 |
 | `metrics-summary-protocol` | wire DTO、编码与解码、版本、请求/ACK/错误消息 | core、序列化依赖；不依赖网络传输或 ClickHouse |
 | `metrics-summary-sink-remote` | RemoteSink、HTTP/TCP 连接、超时、ACK 校验和错误分类 | core、protocol、网络客户端依赖 |
-| `metrics-summary-collector` | 可运行服务 binary 和可测试 library；接收、准入、合批、写入、ACK、优雅关闭 | core、protocol、sink-clickhouse；不依赖 Recorder/t-digest，不内建服务端 TLS |
+| `metrics-summary-collector` | 接收、准入、合批、写入、ACK、优雅关闭及可选的自监控 | core、protocol、sink-clickhouse，`self-metrics` feature 引入 metrics-exporter-summary |
 
 核心 crate 重导出用户配置 recorder 常用的 core 类型；后端由应用显式构造并传给 builder。核心 crate 不反向依赖所有 sink，因此仅使用内存后端的压测或单测不会引入 ClickHouse、HTTP 和异步运行时。
 
@@ -614,6 +614,8 @@ collector 是另一进程，需要单独预算网络接收与解码、待处理 
 
 后端失败不能通过同一个 Recorder 递归记录失败指标。存储客户端或日志层若会再次产生 metrics，也需要隔离或重入保护。
 
+Collector 默认编译 `self-metrics` 功能，运行时默认关闭。将 `[self_metrics]` 下的 `enabled` 设为 `true` 后，独立 Recorder 使用单独的 `ClickHouseSink` 直写同一数据库，复用现有表结构。自监控批次不进入业务准入、去重、合批和 ACK 路径，也不安装全局 Recorder。指标统一使用 `collector.` 前缀，只带 `host` 和 `instance` 标签。上报失败不改变业务批次的确认结果。关闭时在服务剩余超时预算内为最后一次上报最多等待一秒。配置及统计口径见[部署指南](deploy/collector/README.md#collector-self-monitoring)。
+
 当前 sampler、writer 及可选的压缩线程抑制通过本 recorder 产生的嵌套埋点；诊断通过独立计数读取。`Control::last_write_error()` 保留最近一次写入/flush 错误及时间，消息限制为 1024 个 Unicode 字符，即使重试恢复也保留，以便故障定位。Closed 时替换整个注册表以释放峰值 HashMap 容量；用户仍持有的 handle 和 snapshot 引用按各自所有权释放。
 
 ## 9. 算法与依赖选择
@@ -664,7 +666,7 @@ t-digest 不承诺通用的固定相对误差。要验证顺序、重复值、�
 - 网络协议：支持版本校验、未知必需类型、u64 边界、截断及畸形消息、编码与模型限额、拒绝压缩、身份校验、TCP 半帧与重连；解码错误必须整批拒绝。
 - ACK 策略：Enqueued 在准入后、数据库完成前可返回；ClickHouseConfirmed 不提前返回；不支持的策略拒绝、较弱 ACK 不满足较强请求。源端 flush/shutdown 报告各自边界，不把入队模式当成等待落库。
 - collector：多节点合批只拼接行；低流量超时提交、满队列拒绝、请求取消后已准入批次继续处理、ACK 丢失重发、有界缓存状态、重试耗尽及关闭排空。已发 Enqueued ACK 后数据库失败只更新 collector 诊断，不伪造源端补报。
-- 生命周期和依赖：纯内存依赖组合不引入网络运行时；独立 collector 不依赖 Recorder 实现；临时运行时及 SDK 在指定线程创建和释放。
+- 纯内存依赖组合不引入网络运行时。Collector 自监控与业务写入隔离，启用时验证自监控批次不会递归计入业务统计。临时运行时及 SDK 在指定线程创建和释放。
 
 网络、数据库和 ACK 时机测试使用故障注入或可控测试服务；真实 ClickHouse 集成测试在锁定的最低支持版本和目标部署版本上运行，覆盖现有表的重复行为及异步插入设置。
 

@@ -112,6 +112,104 @@ fn unblock(record: &Record) {
     *record.block.lock().unwrap() = false;
     record.changed.notify_all();
 }
+
+#[cfg(feature = "self-metrics")]
+#[tokio::test]
+async fn self_metrics_separate_queue_snapshots_groups_and_write_attempts() {
+    use metrics_exporter_summary::{Builder, Config};
+    use metrics_summary_sink_memory::MemorySink;
+    use MetricValue::{CounterDelta, GaugeSnapshot, HistogramSummary};
+
+    fn value<'a>(window: &'a Batch, name: &str) -> &'a MetricValue {
+        let row = window
+            .rows
+            .iter()
+            .find(|row| row.name.as_ref() == name)
+            .unwrap_or_else(|| panic!("missing {name}"));
+        &row.value
+    }
+    let monitoring = || {
+        let (sink, reader) = MemorySink::new(Default::default()).unwrap();
+        let (recorder, control) = Builder::for_service("test", "collector")
+            .unwrap()
+            .config(Config {
+                collect_interval: None,
+                ..Default::default()
+            })
+            .build(sink)
+            .unwrap();
+        (recorder, control, reader)
+    };
+    let record = Arc::new(Record::default());
+    *record.block.lock().unwrap() = true;
+    record.failures.store(2, Ordering::SeqCst);
+    let mut cfg = config();
+    cfg.max_pending_batches = 2;
+    cfg.group_max_batches = 1;
+    let collector = setup(cfg, record.clone());
+    let (recorder, control, reader) = monitoring();
+    collector.bind_self_metrics(&recorder).unwrap();
+    let (other, unused, _) = monitoring();
+    assert!(collector.bind_self_metrics(&other).is_err());
+    assert_eq!(unused.diagnostics().registered_series, 0);
+    unused.shutdown_default().unwrap();
+
+    let ack = collector
+        .submit(batch(1), AckPolicy::Enqueued, deadline())
+        .await;
+    assert_eq!(ack.status, Status::Ok as i32);
+    until(|| record.attempts.load(Ordering::SeqCst) == 1).await;
+    collector.sample_self_metrics();
+    let first = reader
+        .get(control.flush(Duration::from_secs(3)).unwrap().target)
+        .unwrap();
+    unblock(&record);
+    assert!(first.rows.iter().all(|row| row.labels.len() == 2
+        && row.labels["host"] == first.source.hostname
+        && row.labels["instance"] == "collector"));
+    assert_eq!(
+        value(&first, "collector.accepted_batches"),
+        &CounterDelta { delta_value: 1 }
+    );
+    assert_eq!(
+        value(&first, "collector.pending_batches_usage_bps"),
+        &GaugeSnapshot {
+            current_value: 5000
+        }
+    );
+    assert!(matches!(
+        value(&first, "collector.group_batches"),
+        HistogramSummary { count: 1, .. }
+    ));
+
+    until(|| collector.diagnostics().clickhouse_confirmed_batches == 1).await;
+    assert!(collector.shutdown(deadline()).await.drained);
+    collector.sample_self_metrics();
+    let last = reader
+        .get(control.shutdown_default().unwrap().target)
+        .unwrap();
+    assert_eq!(
+        value(&last, "collector.accepted_batches"),
+        &CounterDelta { delta_value: 0 }
+    );
+    assert_eq!(
+        value(&last, "collector.retries"),
+        &CounterDelta { delta_value: 2 }
+    );
+    assert_eq!(
+        value(&last, "collector.pending_batches_usage_bps"),
+        &GaugeSnapshot { current_value: 0 }
+    );
+    assert!(matches!(
+        value(&last, "collector.write_duration_ns"),
+        HistogramSummary { count: 3, .. }
+    ));
+    assert!(!last
+        .rows
+        .iter()
+        .any(|row| row.name.as_ref() == "collector.group_batches"));
+}
+
 #[tokio::test]
 async fn enqueued_precedes_database_confirmed_waits_and_cancelled_waiter_keeps_batch() {
     let record = Arc::new(Record::default());

@@ -138,13 +138,7 @@ async fn handle(
         )
         .await
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "frame deadline"))??;
-        let decoded =
-            metrics_summary_protocol::decode_request(&body, &collector.config().protocol_limits());
-        drop(body);
-        let ack = match decoded {
-            Ok((batch, policy)) => collector.submit(batch, policy, deadline).await,
-            Err(e) => collector.reject(None, AckPolicy::Enqueued, Status::Invalid, &e.to_string()),
-        };
+        let ack = collector.receive(body, deadline).await;
         let bytes = metrics_summary_protocol::encode_ack(&ack).map_err(|error| {
             std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
         })?;

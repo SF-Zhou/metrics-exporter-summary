@@ -217,6 +217,11 @@ either layout. The collector has no built-in server TLS; HTTPS clients verify
 certificates and hostnames. `--check-config` validates syntax and limits without
 opening a listener or writing database rows.
 
+To monitor the collector itself, set `enabled = true` in the optional
+`[self_metrics]` section. The collector writes `collector.*` metrics directly
+to ClickHouse, including for TCP-only deployments. See the
+[metric definitions and Grafana queries](deploy/collector/README.md#collector-self-monitoring).
+
 ## Delivery and query semantics
 
 - The recorder uses bounded memory, without a WAL. Process/collector crashes and
