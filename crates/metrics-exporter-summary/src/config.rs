@@ -3,6 +3,8 @@ use std::time::Duration;
 /// Bounded recorder resource and scheduling configuration.
 #[derive(Debug, Clone)]
 pub struct Config {
+    /// Automatic sampling starts at multiples of this period since the Unix epoch.
+    /// Defaults to 1 second. Missed boundaries are skipped.
     /// `None` disables automatic sampling; explicit flush/shutdown still collect.
     pub collect_interval: Option<Duration>,
     /// Maximum centroids retained by each digest.
@@ -51,7 +53,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            collect_interval: Some(Duration::from_secs(10)),
+            collect_interval: Some(Duration::from_secs(1)),
             digest_compression: 100,
             buffer_capacity: 32,
             compression_blocks: 0,

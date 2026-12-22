@@ -28,7 +28,7 @@
 //!         password: std::env::var("METRICS_CLICKHOUSE_PASSWORD").ok(),
 //!         ..ClickHouseConfig::default()
 //!     })?;
-//!     // The default recorder collects every 10 seconds on a background thread.
+//!     // The default recorder collects every second on a background thread.
 //!     // `host` is discovered from the OS; `instance` identifies this process.
 //!     let (recorder, control) =
 //!         Builder::for_service("api", format!("pid-{}", std::process::id()))?

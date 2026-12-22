@@ -1,7 +1,7 @@
 //! Best-effort telemetry for the service binary. Only this thread waits on
 //! recorder flushes, so a slow ClickHouse cannot stall ingestion or ACKs.
 use super::SelfMetricsConfig;
-use metrics_exporter_summary::{Builder, Config, Control};
+use metrics_exporter_summary::{Builder, Clock, Config, Control, SystemClock};
 use metrics_summary_collector::Collector;
 use metrics_summary_sink_clickhouse::{ClickHouseConfig, ClickHouseSink};
 use std::{
@@ -32,7 +32,7 @@ impl Reporter {
             password: database.password,
             tls_ca_pem: database.tls_ca_pem,
             tables: database.tables,
-            // The recorder already batches a full interval. Waiting for another
+            // The recorder already batches each window. Waiting for another
             // server-side batch per table could exhaust the export deadline.
             async_insert: false,
             connect_timeout: database.connect_timeout.min(TIMEOUT),
@@ -80,10 +80,9 @@ impl Reporter {
 }
 
 fn run(collector: &Collector, control: Control, stop: mpsc::Receiver<Instant>, interval: Duration) {
-    let mut next = Instant::now() + interval;
     let mut healthy = true;
     loop {
-        let final_deadline = match stop.recv_timeout(next.saturating_duration_since(Instant::now()))
+        let final_deadline = match stop.recv_timeout(SystemClock.time_until_next_interval(interval))
         {
             Ok(deadline) => Some(deadline),
             Err(mpsc::RecvTimeoutError::Timeout) => None,
@@ -105,10 +104,6 @@ fn run(collector: &Collector, control: Control, stop: mpsc::Receiver<Instant>, i
         healthy = success;
         if final_deadline.is_some() {
             return;
-        }
-        next += interval;
-        if next <= Instant::now() {
-            next = Instant::now() + interval;
         }
     }
 }

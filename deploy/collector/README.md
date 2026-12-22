@@ -48,14 +48,15 @@ Default builds include the `self-metrics` Cargo feature. For a TCP-only binary w
 self-monitoring, build with `--no-default-features --features tcp,self-metrics`.
 To opt in, set `enabled = true` under `[self_metrics]` in [collector.toml](collector.toml)
 and restart the service. Omitting the section disables export.
-The default `interval_ms` is 10000 (range 1000–86400000). Each window writes
-even when the collector is idle. The minimum interval matches the one-second
+The default `interval_ms` is 1000 (range 1000–86400000). Sampling targets
+multiples of this interval since the Unix epoch, just like the recorder.
+Each window writes even when the collector is idle. The minimum interval matches the one-second
 precision of the existing ClickHouse tables.
 The only labels are `host` and `instance`. Set a distinct `instance` for each collector on the
 same host (default `"collector"`). Reserve the `collector.` prefix for these metrics.
 
 A dedicated recorder and ClickHouse sink use the existing `[clickhouse]` connection
-settings and tables. The recorder batches a full interval and writes synchronously
+settings and tables. The recorder batches each window and writes synchronously
 on its own worker, even when business writes use `async_insert`.
 Samples bypass ingestion, deduplication, grouping and ACKs. Export is best
 effort. Shutdown waits up to one second for the final export within the existing

@@ -69,7 +69,7 @@ impl Builder {
         self.config = config;
         self
     }
-    /// Overrides exported wall timestamps, for deterministic boundary/clock-step tests.
+    /// Overrides the wall clock used for timestamps and automatic collection alignment.
     pub fn clock(mut self, clock: Arc<dyn crate::Clock>) -> Self {
         self.clock = clock;
         self

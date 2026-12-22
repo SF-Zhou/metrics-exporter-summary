@@ -107,9 +107,13 @@ MergeTree tables, including the optional `method`/`type` label columns.
 Schema checks require the written columns and types, permit additional columns,
 and do not constrain or change the deployed engine, sorting key, partition or TTL.
 
-The default automatic collection period is 10 seconds. Set `collect_interval` to
-`None` for deterministic manual snapshots. An explicit flush closes a window and
-resets the automatic timer. Reading memory history never creates a new window.
+Automatic collection targets multiples of `collect_interval` since the Unix
+epoch. By default, workers aim to start at each whole second. Keep host
+clocks synchronized.
+The first window can be short. An explicit flush closes a window immediately
+and leaves the next scheduled boundary in place. Missed boundaries are skipped.
+Set `collect_interval` to `None` for manual snapshots. Reading memory history
+never creates a new window.
 
 Each in-process/transport batch carries `timestamp` (signed Unix nanoseconds when scanning and
 summarization finish) and `duration_ns` (unsigned nanoseconds since the previous
@@ -164,7 +168,7 @@ is checked separately when each thread first records a duration.
 
 [examples/server.rs](crates/metrics-exporter-summary/examples/server.rs) runs an
 Axum service with an installed global recorder, a prebound operation group,
-bounded configuration, and automatic collection every two seconds.
+bounded configuration, and automatic collection every second.
 It uses MemorySink so it runs without a collector or database:
 
 ```sh
@@ -172,7 +176,7 @@ cargo run -p metrics-exporter-summary --example server
 
 # In another terminal, send concurrent requests and inspect the next snapshot.
 seq 1 20 | xargs -P 4 -I '{}' curl -fsS http://127.0.0.1:3000/work
-sleep 2
+sleep 1
 curl -fsS http://127.0.0.1:3000/metrics
 curl -fsS http://127.0.0.1:3000/diagnostics
 ```

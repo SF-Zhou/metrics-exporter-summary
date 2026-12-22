@@ -75,9 +75,10 @@
 //!
 //! # Collection and labels
 //!
-//! Automatic collection defaults to ten seconds; [`Config::collect_interval`]
-//! disables it when set to `None`. Explicit flushes close a new window and reset
-//! the automatic timer. Histogram observations and Counter increments are drained
+//! Automatic collection starts at multiples of [`Config::collect_interval`]
+//! since the Unix epoch (default every second). Set it to `None` to disable
+//! automatic collection. Explicit flushes close a window immediately without
+//! shifting the schedule. Histogram observations and Counter increments are drained
 //! each collection, including when subsequent delivery fails. Counter `absolute`
 //! contributes only increases over its retained total. Gauges retain their current
 //! value; once initialized they are sampled every round.
