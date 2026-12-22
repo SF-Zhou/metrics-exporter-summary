@@ -220,11 +220,8 @@ fn encoding_preflight_counts_escaped_flat_labels_and_enforces_limits() {
     let timestamp = timestamp(batch.timestamp).unwrap();
     let mut body = Vec::new();
     for row in &batch.rows {
-        serde_json::to_writer(
-            &mut body,
-            &EncodedRow::new(&batch, row, timestamp, &limits).unwrap(),
-        )
-        .unwrap();
+        serde_json::to_writer(&mut body, &EncodedRow::new(&batch, row, timestamp).unwrap())
+            .unwrap();
         body.push(b'\n');
     }
     assert_eq!(encoded_batch_bytes(&batch, &limits).unwrap(), body.len());
@@ -255,7 +252,14 @@ fn encoding_preflight_counts_escaped_flat_labels_and_enforces_limits() {
     let batch = Batch::from(batch);
     batch.validate(&limits).unwrap();
     assert!(encoded_batch_bytes_with_limits(&batch, &limits, 4 * 1024 * 1024, deadline()).is_err());
-    assert!(encoded_batch_bytes(&batch, &limits).unwrap() > 4 * 1024 * 1024);
+    let size = encoded_batch_bytes(&batch, &limits).unwrap();
+    assert!(size > 4 * 1024 * 1024);
+    let prepared = PreparedBatch::new(Arc::new(batch), &limits, size, deadline()).unwrap();
+    assert_eq!(prepared.encoded_bytes(), size);
+    assert_eq!(
+        prepared.retained_bytes(),
+        prepared.batch().estimated_bytes()
+    );
 }
 
 #[test]
@@ -805,4 +809,44 @@ fn seconds_and_integer_boundaries_are_checked_without_rounding() {
         delta_value: i64::MAX as u64 + 1
     })
     .is_err());
+}
+
+#[test]
+fn prepared_and_uncached_groups_produce_identical_payloads_and_obey_writer_limits() {
+    let batch = batch();
+    let limits = ValidationLimits::default();
+    let size = encoded_batch_bytes(&batch, &limits).unwrap();
+    let prepare = |maximum| PreparedBatch::new(batch.clone(), &limits, maximum, deadline());
+    assert!(prepare(size - 1).is_err());
+    let cached = prepare(size).unwrap();
+    let mut uncached = prepare(size).unwrap();
+    assert!(cached.retained_bytes() > batch.estimated_bytes());
+    assert!(cached.retained_bytes() <= batch.estimated_bytes() * 2);
+    uncached.discard_cache();
+    assert_eq!(uncached.retained_bytes(), batch.estimated_bytes());
+    assert_eq!(cached.encoded_bytes(), uncached.encoded_bytes());
+    let group = [cached, uncached];
+
+    let (endpoint, rx, server) = mock((0..6).map(|_| Reply::success()).collect());
+    let mut writer = writer(endpoint);
+    writer.config.max_encoded_bytes = size * 2 - 1;
+    let error = writer.write_prepared(&group, deadline()).unwrap_err();
+    assert_eq!(error.outcome, CommitOutcome::NotCommitted);
+    writer.config.max_encoded_bytes = size * 2;
+    writer.config.validation_limits.max_rows = 1;
+    assert!(writer.write_prepared(&group, deadline()).is_err());
+    writer.config.validation_limits = limits;
+    assert!(writer.write_prepared(&group, Instant::now()).is_err());
+    writer.write_prepared(&group, deadline()).unwrap();
+    writer.write_prepared(&group, deadline()).unwrap();
+    writer
+        .write_group(&[batch.clone(), batch], deadline())
+        .unwrap();
+    server.join().unwrap();
+    let requests: Vec<_> = rx.try_iter().collect();
+    assert_eq!(requests.len(), 6);
+    for i in 0..2 {
+        assert_eq!(requests[i].body, requests[i + 2].body);
+        assert_eq!(requests[i].body, requests[i + 4].body);
+    }
 }

@@ -4,7 +4,7 @@
 #[path = "support/capacity_workload.rs"]
 mod workload;
 
-use metrics_summary_collector::{Collector, CollectorConfig, GroupWriter};
+use metrics_summary_collector::{Collector, CollectorConfig, GroupWriter, PreparedBatch};
 use metrics_summary_core::{
     Batch, BatchId, MetricValue, Row, Sink, Source, WriteError, MODEL_VERSION,
 };
@@ -96,12 +96,16 @@ impl GroupWriter for ObservedGroupWriter {
     ) -> Result<(), metrics_summary_collector::ConfigError> {
         GroupWriter::validate_config(&self.inner, config)
     }
-    fn write_group(&mut self, batches: &[Arc<Batch>], deadline: Instant) -> Result<(), WriteError> {
+    fn write_group(
+        &mut self,
+        batches: &[PreparedBatch],
+        deadline: Instant,
+    ) -> Result<(), WriteError> {
         let started = Instant::now();
-        let result = self.inner.write_group(batches, deadline);
+        let result = self.inner.write_prepared(batches, deadline);
         self.groups.lock().unwrap().push(json!({
-            "batches": batches.len(), "rows": batches.iter().map(|b| b.rows.len()).sum::<usize>(),
-            "samples": batches.iter().map(|b| b.histogram_samples()).sum::<u64>(),
+            "batches": batches.len(), "rows": batches.iter().map(|b| b.batch().rows.len()).sum::<usize>(),
+            "samples": batches.iter().map(|b| b.batch().histogram_samples()).sum::<u64>(),
             "duration_ns": started.elapsed().as_nanos() as u64, "success": result.is_ok()
         }));
         result

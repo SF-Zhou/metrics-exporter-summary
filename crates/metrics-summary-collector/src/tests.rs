@@ -53,7 +53,7 @@ struct Record {
 }
 struct Writer(Arc<Record>);
 impl GroupWriter for Writer {
-    fn write_group(&mut self, batches: &[Arc<Batch>], until: Instant) -> Result<(), WriteError> {
+    fn write_group(&mut self, batches: &[PreparedBatch], until: Instant) -> Result<(), WriteError> {
         self.0.attempts.fetch_add(1, Ordering::SeqCst);
         let mut block = self.0.block.lock().unwrap();
         while *block && Instant::now() < until {
@@ -88,7 +88,11 @@ impl GroupWriter for Writer {
                 "injected lost commit ACK",
             ));
         }
-        self.0.groups.lock().unwrap().push(batches.to_vec());
+        self.0
+            .groups
+            .lock()
+            .unwrap()
+            .push(batches.iter().map(|item| item.batch().clone()).collect());
         Ok(())
     }
 }
@@ -776,7 +780,7 @@ async fn storage_encoding_budget_rejects_single_batch_and_splits_groups() {
 async fn diagnostic_error_reason_is_bounded_redacted_and_survives_recovery() {
     struct FailsOnce(bool);
     impl GroupWriter for FailsOnce {
-        fn write_group(&mut self, _: &[Arc<Batch>], _: Instant) -> Result<(), WriteError> {
+        fn write_group(&mut self, _: &[PreparedBatch], _: Instant) -> Result<(), WriteError> {
             if self.0 {
                 self.0 = false;
                 Err(WriteError::new(
@@ -950,4 +954,31 @@ fn dedup_retries_replace_only_their_own_expiry_and_never_evict_pending() {
     assert!(cache.completed.is_empty());
     assert!(cache.entries.contains_key(&pending));
     assert!(cache.entries.contains_key(&next));
+}
+
+#[tokio::test]
+async fn optional_json_cache_counts_against_the_pending_budget_until_completion() {
+    for cache_allowed in [false, true] {
+        let b = batch(1);
+        let bytes = b.estimated_bytes();
+        let cfg = CollectorConfig {
+            max_pending_bytes: if cache_allowed { 2 * bytes } else { bytes },
+            ..config()
+        };
+        let record = Arc::new(Record::default());
+        *record.block.lock().unwrap() = true;
+        let collector = setup(cfg, record.clone());
+        let ack = collector.submit(b, AckPolicy::Enqueued, deadline()).await;
+        assert_eq!(ack.status, Status::Ok as i32);
+        until(|| record.attempts.load(Ordering::SeqCst) == 1).await;
+        let pending = collector.diagnostics().pending_bytes;
+        if cache_allowed {
+            assert!(pending > bytes && pending <= 2 * bytes);
+        } else {
+            assert_eq!(pending, bytes);
+        }
+        unblock(&record);
+        assert!(collector.shutdown(deadline()).await.drained);
+        assert_eq!(collector.diagnostics().pending_bytes, 0);
+    }
 }

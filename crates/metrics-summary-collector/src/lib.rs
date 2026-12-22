@@ -91,6 +91,7 @@
 use metrics_summary_core::{Batch, BatchId, CommitOutcome, ErrorKind, WriteError};
 use metrics_summary_protocol::{AckPolicy, ProtocolLimits, Status};
 use metrics_summary_sink_clickhouse::ClickHouseBatchWriter;
+pub use metrics_summary_sink_clickhouse::PreparedBatch;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -130,7 +131,7 @@ pub struct CollectorConfig {
     pub max_encoded_bytes: usize,
     /// Maximum admitted batches across queue, writes, and retries. Default: 1,024.
     pub max_pending_batches: usize,
-    /// Maximum retained model byte estimate across all admitted batches. Default: 128 MiB.
+    /// Maximum retained model and cached payload bytes across all admitted batches. Default: 128 MiB.
     pub max_pending_bytes: usize,
     /// Maximum source batches in one storage group. Default: 64.
     pub group_max_batches: usize,
@@ -297,12 +298,17 @@ pub trait GroupWriter: Send + 'static {
         Ok(())
     }
     /// Write all batches before the monotonic deadline and report their commit outcome.
+    /// Custom writers can access original models with [`PreparedBatch::batch`].
     ///
     /// The collector may retry the same immutable group on retryable failures.
     /// Honor the deadline and use [`WriteError`] to distinguish failures known
     /// not to have committed from unknown outcomes. Error messages must not
     /// contain credentials or sensitive backend response bodies.
-    fn write_group(&mut self, batches: &[Arc<Batch>], deadline: Instant) -> Result<(), WriteError>;
+    fn write_group(
+        &mut self,
+        batches: &[PreparedBatch],
+        deadline: Instant,
+    ) -> Result<(), WriteError>;
 }
 impl GroupWriter for ClickHouseBatchWriter {
     fn validate_config(&self, config: &CollectorConfig) -> Result<(), ConfigError> {
@@ -320,8 +326,12 @@ impl GroupWriter for ClickHouseBatchWriter {
         }
         Ok(())
     }
-    fn write_group(&mut self, batches: &[Arc<Batch>], deadline: Instant) -> Result<(), WriteError> {
-        ClickHouseBatchWriter::write_group(self, batches, deadline)
+    fn write_group(
+        &mut self,
+        batches: &[PreparedBatch],
+        deadline: Instant,
+    ) -> Result<(), WriteError> {
+        ClickHouseBatchWriter::write_prepared(self, batches, deadline)
     }
 }
 #[derive(Clone, Debug)]
@@ -417,9 +427,7 @@ impl Dedup {
     }
 }
 struct Accepted {
-    batch: Arc<Batch>,
-    bytes: usize,
-    encoded_bytes: usize,
+    prepared: PreparedBatch,
     accepted_at: Instant,
 }
 struct State {
@@ -519,11 +527,11 @@ pub struct Diagnostics {
     pub inserted_rows: u64,
     /// Current admitted batches awaiting terminal confirmation or failure.
     pub pending_batches: usize,
-    /// Current retained model byte estimate for all pending batches.
+    /// Current estimated model and cached payload bytes for all pending batches.
     pub pending_bytes: usize,
     /// Current admitted batches in groups that have entered retry processing.
     pub retrying_batches: u64,
-    /// Current retained model byte estimate of groups in retry processing.
+    /// Current estimated model and cached payload bytes of groups in retry processing.
     pub retrying_bytes: u64,
     /// Monotonic age of the oldest pending batch, in milliseconds; zero when empty.
     pub oldest_pending_age_ms: u64,
@@ -543,7 +551,7 @@ pub struct ShutdownReport {
     pub drained: bool,
     /// Accepted batches still pending when shutdown returns.
     pub unconfirmed_batches: usize,
-    /// Retained model byte estimate of the remaining pending batches.
+    /// Estimated model and cached payload bytes of the remaining pending batches.
     pub unconfirmed_bytes: usize,
     /// Cumulative accepted batches dropped during the collector's lifetime.
     pub dropped_after_acceptance: u64,
@@ -750,13 +758,24 @@ impl Collector {
             return self.reject(Some(id), policy, Status::Invalid, &e.to_string());
         }
         let bytes = batch.estimated_bytes();
-        let encoded_bytes = match metrics_summary_sink_clickhouse::encoded_batch_bytes_with_limits(
-            &batch,
+        if batch.rows.len() > config.group_max_rows
+            || bytes > config.group_max_bytes
+            || bytes > config.max_pending_bytes
+        {
+            return self.reject(
+                Some(id),
+                policy,
+                Status::Invalid,
+                "batch cannot fit one insert group",
+            );
+        }
+        let mut prepared = match PreparedBatch::new(
+            Arc::new(batch),
             &config.validation,
             config.group_max_encoded_bytes,
             deadline,
         ) {
-            Ok(n) => n,
+            Ok(batch) => batch,
             Err(e) => {
                 return self.reject(
                     Some(id),
@@ -770,19 +789,8 @@ impl Collector {
                 )
             }
         };
-        if batch.rows.len() > config.group_max_rows
-            || bytes > config.group_max_bytes
-            || bytes > config.max_pending_bytes
-        {
-            return self.reject(
-                Some(id),
-                policy,
-                Status::Invalid,
-                "batch cannot fit one insert group",
-            );
-        }
         // Canonical model encoding excludes requested ACK level; retries may ask for stronger confirmation.
-        let fingerprint = match fingerprint(&batch) {
+        let fingerprint = match fingerprint(prepared.batch()) {
             Ok(bytes) => bytes,
             Err(error) => {
                 return self.reject(Some(id), policy, Status::Invalid, &error.to_string());
@@ -826,19 +834,23 @@ impl Collector {
                 None
             };
             if let Some(receiver) = existing {
+                // A duplicate confirmation waiter does not own a queued copy.
+                drop(state);
+                drop(prepared);
                 Ok(receiver)
             } else if state.pending_batches >= config.max_pending_batches
                 || bytes > config.max_pending_bytes.saturating_sub(state.pending_bytes)
             {
                 Err("collector pending capacity exhausted")
             } else if let Some(rx) = state.dedup.admit(id, fingerprint, config.dedup_capacity) {
+                if prepared.retained_bytes() > config.max_pending_bytes - state.pending_bytes {
+                    prepared.discard_cache();
+                }
                 state.pending_batches += 1;
-                state.pending_bytes += bytes;
+                state.pending_bytes += prepared.retained_bytes();
                 state.oldest_pending.insert(id, now);
                 state.queue.push_back(Accepted {
-                    batch: Arc::new(batch),
-                    bytes,
-                    encoded_bytes,
+                    prepared,
                     accepted_at: now,
                 });
                 self.shared()
@@ -962,9 +974,9 @@ fn worker(shared: &Arc<Shared>, writer: &mut dyn GroupWriter) {
                 let mut encoded = 0usize;
                 let mut count = 0usize;
                 for item in &state.queue {
-                    rows = rows.saturating_add(item.batch.rows.len());
-                    bytes = bytes.saturating_add(item.bytes);
-                    encoded = encoded.saturating_add(item.encoded_bytes);
+                    rows = rows.saturating_add(item.prepared.batch().rows.len());
+                    bytes = bytes.saturating_add(item.prepared.batch().estimated_bytes());
+                    encoded = encoded.saturating_add(item.prepared.encoded_bytes());
                     count += 1;
                     if rows >= shared.config.group_max_rows
                         || bytes >= shared.config.group_max_bytes
@@ -995,25 +1007,26 @@ fn worker(shared: &Arc<Shared>, writer: &mut dyn GroupWriter) {
             let mut encoded = 0usize;
             while let Some(item) = state.queue.front() {
                 if group.len() >= shared.config.group_max_batches
-                    || rows.saturating_add(item.batch.rows.len()) > shared.config.group_max_rows
-                    || bytes.saturating_add(item.bytes) > shared.config.group_max_bytes
-                    || encoded.saturating_add(item.encoded_bytes)
+                    || rows.saturating_add(item.prepared.batch().rows.len())
+                        > shared.config.group_max_rows
+                    || bytes.saturating_add(item.prepared.batch().estimated_bytes())
+                        > shared.config.group_max_bytes
+                    || encoded.saturating_add(item.prepared.encoded_bytes())
                         > shared.config.group_max_encoded_bytes
                 {
                     break;
                 }
                 let item = state.queue.pop_front().unwrap();
-                rows += item.batch.rows.len();
-                bytes += item.bytes;
-                encoded += item.encoded_bytes;
-                group.push(item);
+                rows += item.prepared.batch().rows.len();
+                bytes += item.prepared.batch().estimated_bytes();
+                encoded += item.prepared.encoded_bytes();
+                group.push(item.prepared);
             }
             group
         };
         if group.is_empty() {
             continue;
         }
-        let batches: Vec<_> = group.iter().map(|a| a.batch.clone()).collect();
         let retry_until = Instant::now() + Duration::from_millis(shared.config.retry_deadline_ms);
         let mut attempt = 0;
         let mut unknown = false;
@@ -1043,7 +1056,7 @@ fn worker(shared: &Arc<Shared>, writer: &mut dyn GroupWriter) {
             attempt += 1;
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 writer.write_group(
-                    &batches,
+                    &group,
                     deadline.min(
                         Instant::now() + Duration::from_millis(shared.config.db_write_timeout_ms),
                     ),
@@ -1083,7 +1096,7 @@ fn worker(shared: &Arc<Shared>, writer: &mut dyn GroupWriter) {
                             .retrying_batches
                             .fetch_add(group.len() as u64, Ordering::Relaxed);
                         shared.counters.retrying_bytes.fetch_add(
-                            group.iter().map(|a| a.bytes as u64).sum(),
+                            group.iter().map(|a| a.retained_bytes() as u64).sum(),
                             Ordering::Relaxed,
                         );
                     }
@@ -1118,7 +1131,7 @@ fn worker(shared: &Arc<Shared>, writer: &mut dyn GroupWriter) {
                 .retrying_batches
                 .fetch_sub(group.len() as u64, Ordering::Relaxed);
             shared.counters.retrying_bytes.fetch_sub(
-                group.iter().map(|a| a.bytes as u64).sum(),
+                group.iter().map(|a| a.retained_bytes() as u64).sum(),
                 Ordering::Relaxed,
             );
         }
@@ -1126,7 +1139,7 @@ fn worker(shared: &Arc<Shared>, writer: &mut dyn GroupWriter) {
         if success {
             shared.counters.groups.fetch_add(1, Ordering::Relaxed);
             shared.counters.rows.fetch_add(
-                batches.iter().map(|b| b.rows.len() as u64).sum(),
+                group.iter().map(|b| b.batch().rows.len() as u64).sum(),
                 Ordering::Relaxed,
             );
         }
@@ -1134,13 +1147,13 @@ fn worker(shared: &Arc<Shared>, writer: &mut dyn GroupWriter) {
         if success {
             state.last_confirmed_unix_ms = Some(unix_ms());
         }
-        for accepted in group {
+        for accepted in &group {
             state.pending_batches -= 1;
-            state.pending_bytes -= accepted.bytes;
-            state.oldest_pending.remove(&accepted.batch.id);
+            state.pending_bytes -= accepted.retained_bytes();
+            state.oldest_pending.remove(&accepted.batch().id);
             state
                 .dedup
-                .finish(accepted.batch.id, completion.clone(), Instant::now());
+                .finish(accepted.batch().id, completion.clone(), Instant::now());
             if success {
                 shared.counters.written.fetch_add(1, Ordering::Relaxed);
             } else {
