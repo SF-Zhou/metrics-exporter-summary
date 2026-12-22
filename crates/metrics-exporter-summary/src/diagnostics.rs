@@ -73,17 +73,23 @@ pub struct DiagnosticsSnapshot {
 const ACCEPTED_STRIPES: usize = 64;
 
 #[repr(align(128))]
+#[derive(Debug)]
 struct PaddedAtomicU64(AtomicU64);
 
 pub(crate) struct StripedCounter {
-    stripes: [PaddedAtomicU64; ACCEPTED_STRIPES],
+    stripes: Box<[PaddedAtomicU64; ACCEPTED_STRIPES]>,
 }
 
 impl Default for StripedCounter {
     fn default() -> Self {
-        Self {
-            stripes: [const { PaddedAtomicU64(AtomicU64::new(0)) }; ACCEPTED_STRIPES],
-        }
+        // Build on the heap to avoid an 8 KiB stack temporary in Builder::build.
+        // Keep the fixed length so the masked index needs no runtime bounds check.
+        let stripes = (0..ACCEPTED_STRIPES)
+            .map(|_| PaddedAtomicU64(AtomicU64::new(0)))
+            .collect::<Vec<_>>()
+            .try_into()
+            .expect("one counter per stripe");
+        Self { stripes }
     }
 }
 
