@@ -5,6 +5,7 @@ use metrics_exporter_summary::{metrics, Builder, Config};
 use metrics_summary_core::{Batch, CompletionBoundary, Sink, WriteError};
 use serde_json::json;
 use std::{
+    collections::BTreeMap,
     fs,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -232,17 +233,18 @@ pub fn run<S: Sink>(sink: S, application: &str) -> serde_json::Value {
     let monitor_running = running.clone();
     let monitor_control = control.clone();
     let monitor = thread::spawn(move || {
-        let mut collections = Vec::new();
-        let mut previous = 0;
+        // Repeated polls and the explicit shutdown sample may all observe
+        // the same collection. Keep only the latest reading per sequence.
+        let mut collections = BTreeMap::new();
         let mut peak_rss = 0;
         let mut max_active_shards = 0;
         let mut max_queue_batches = 0;
         while monitor_running.load(Ordering::Relaxed) {
             let diagnostics = monitor_control.diagnostics();
-            if diagnostics.collected_batches != previous {
-                previous = diagnostics.collected_batches;
-                collections.push(diagnostics.last_collection_ns);
-            }
+            collections.insert(
+                diagnostics.collected_batches,
+                diagnostics.last_collection_ns,
+            );
             max_active_shards = max_active_shards.max(diagnostics.active_shards);
             max_queue_batches = max_queue_batches.max(diagnostics.queued_batches);
             peak_rss = peak_rss.max(proc_kib("VmRSS:"));
@@ -271,13 +273,17 @@ pub fn run<S: Sink>(sink: S, application: &str) -> serde_json::Value {
     let report = control.shutdown(Duration::from_secs(60)).unwrap();
     let shutdown_elapsed = shutdown_started.elapsed();
     running.store(false, Ordering::Relaxed);
-    let (mut collection_ns, sampled_peak_rss_kib, max_active_shards, max_queue_batches) =
+    let (mut collections, sampled_peak_rss_kib, max_active_shards, max_queue_batches) =
         monitor.join().unwrap();
-    collection_ns.push(control.diagnostics().last_collection_ns);
     let mut measurements = measurements.lock().unwrap();
     let published_samples = measurements.samples;
     let expected_samples = (THREADS * SERIES + RATE * SECONDS) as u64;
     let diagnostics = control.diagnostics();
+    collections.insert(
+        diagnostics.collected_batches,
+        diagnostics.last_collection_ns,
+    );
+    let mut collection_ns: Vec<_> = collections.into_values().collect();
     assert_eq!(
         published_samples, expected_samples,
         "accepted samples must be conserved"
