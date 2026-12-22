@@ -466,35 +466,95 @@ pub fn request(batch: &Batch, policy: AckPolicy) -> wire::Request {
                 name: r.name.to_string(),
                 labels: entries(r.labels.iter()),
                 unit: r.unit.clone(),
-                value: Some(match r.value {
-                    MetricValue::HistogramSummary {
-                        count,
-                        sum,
-                        min,
-                        p50,
-                        p90,
-                        p95,
-                        p99,
-                        max,
-                    } => wire::Value::Histogram(wire::Histogram {
-                        count: Some(count),
-                        sum: Some(sum),
-                        min: Some(min),
-                        p50: Some(p50),
-                        p90: Some(p90),
-                        p95: Some(p95),
-                        p99: Some(p99),
-                        max: Some(max),
-                    }),
-                    MetricValue::CounterDelta { delta_value } => wire::Value::Counter(delta_value),
-                    MetricValue::GaugeSnapshot { current_value } => {
-                        wire::Value::Gauge(current_value)
-                    }
-                }),
+                value: Some(wire_value(&r.value)),
             })
             .collect(),
     }
 }
+fn wire_value(value: &MetricValue) -> wire::Value {
+    match *value {
+        MetricValue::HistogramSummary {
+            count,
+            sum,
+            min,
+            p50,
+            p90,
+            p95,
+            p99,
+            max,
+        } => wire::Value::Histogram(wire::Histogram {
+            count: Some(count),
+            sum: Some(sum),
+            min: Some(min),
+            p50: Some(p50),
+            p90: Some(p90),
+            p95: Some(p95),
+            p99: Some(p99),
+            max: Some(max),
+        }),
+        MetricValue::CounterDelta { delta_value } => wire::Value::Counter(delta_value),
+        MetricValue::GaugeSnapshot { current_value } => wire::Value::Gauge(current_value),
+    }
+}
+
+// Cloning an iterator here only copies the cursor. Its exact size gives
+// MessagePack the array length up front, including for empty label lists.
+struct Sequence<I>(I);
+impl<I> Serialize for Sequence<I>
+where
+    I: ExactSizeIterator + Clone,
+    I::Item: Serialize,
+{
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.clone())
+    }
+}
+
+// Same fixed-position arrays as wire::Request without constructing owned DTOs.
+fn borrowed_request(batch: &Batch, policy: AckPolicy) -> impl Serialize + '_ {
+    let source = &batch.source;
+    (
+        WIRE_VERSION,
+        batch.model_version,
+        policy as i32,
+        (
+            serde_bytes::Bytes::new(batch.id.source_session_id.as_bytes()),
+            batch.id.sequence,
+        ),
+        (
+            &source.application,
+            &source.instance,
+            &source.hostname,
+            Sequence(source.attributes.iter()),
+        ),
+        batch.timestamp,
+        batch.duration_ns,
+        Sequence(batch.rows.iter().map(|r| {
+            (
+                r.metric_id,
+                &*r.name,
+                Sequence(r.labels.iter()),
+                &r.unit,
+                wire_value(&r.value),
+            )
+        })),
+    )
+}
+
+/// Streams the canonical encoding of an already validated batch into a writer.
+///
+/// This emits the same bytes as [`encode_wire_request`] applied to [`request`],
+/// without building an intermediate request or enforcing transport limits.
+/// Used for content fingerprints. Use [`encode_request`] for transport bodies.
+/// On error the writer may contain a partial encoding.
+pub fn write_canonical_request(
+    batch: &Batch,
+    policy: AckPolicy,
+    output: impl std::io::Write,
+) -> Result<(), ProtocolError> {
+    serialize_to(&borrowed_request(batch, policy), output)
+}
+
 /// Validates a batch and encodes an uncompressed MessagePack request.
 ///
 /// Checks the model, retained-memory budget, encoded-body limit and the same
@@ -512,7 +572,7 @@ pub fn encode_request(
     batch
         .validate(&limits.validation)
         .map_err(|e| invalid(e.to_string()))?;
-    let encoded = encode_with_limit(&request(batch, policy), limits.max_encoded_bytes)?;
+    let encoded = encode_with_limit(&borrowed_request(batch, policy), limits.max_encoded_bytes)?;
     preflight(&encoded, limits)?;
     Ok(encoded)
 }
@@ -525,32 +585,45 @@ pub fn encode_wire_request(request: &wire::Request) -> Result<Vec<u8>, ProtocolE
     encode_with_limit(request, usize::MAX)
 }
 
+fn serialize_to(value: &impl Serialize, writer: impl std::io::Write) -> Result<(), ProtocolError> {
+    value
+        .serialize(&mut rmp_serde::Serializer::new(writer).with_struct_tuple())
+        .map_err(|e| invalid(e.to_string()))
+}
+
 fn encode_with_limit(value: &impl Serialize, limit: usize) -> Result<Vec<u8>, ProtocolError> {
-    struct Counter {
-        len: usize,
+    struct Output {
+        bytes: Vec<u8>,
         limit: usize,
     }
-    impl std::io::Write for Counter {
+    impl std::io::Write for Output {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            if bytes.len() > self.limit.saturating_sub(self.len) {
+            let len = self.bytes.len();
+            if bytes.len() > self.limit - len {
                 return Err(std::io::Error::other("encoded message exceeds limit"));
             }
-            self.len += bytes.len();
+            // Cap geometric growth as well as payload length at the wire budget.
+            let capacity = self.bytes.capacity();
+            if bytes.len() > capacity - len {
+                let target = (2 * capacity)
+                    .max(128)
+                    .max(len + bytes.len())
+                    .min(self.limit);
+                self.bytes.reserve_exact(target - len);
+            }
+            self.bytes.extend_from_slice(bytes);
             Ok(bytes.len())
         }
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
     }
-    let mut counter = Counter { len: 0, limit };
-    value
-        .serialize(&mut rmp_serde::Serializer::new(&mut counter).with_struct_tuple())
-        .map_err(|e| invalid(e.to_string()))?;
-    let mut encoded = Vec::with_capacity(counter.len);
-    value
-        .serialize(&mut rmp_serde::Serializer::new(&mut encoded).with_struct_tuple())
-        .map_err(|e| invalid(e.to_string()))?;
-    Ok(encoded)
+    let mut output = Output {
+        bytes: Vec::new(),
+        limit,
+    };
+    serialize_to(value, &mut output)?;
+    Ok(output.bytes)
 }
 mod preflight;
 use preflight::{preflight, preflight_ack};

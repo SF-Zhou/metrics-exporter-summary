@@ -58,6 +58,10 @@ fn roundtrip_u64_uuid_hostname_and_all_kinds() {
         &ProtocolLimits::default(),
     )
     .unwrap();
+    assert_eq!(
+        bytes,
+        encode_wire_request(&request(&batch, AckPolicy::ClickHouseConfirmed)).unwrap()
+    );
     let (decoded, policy) = decode_request(&bytes, &ProtocolLimits::default()).unwrap();
     assert_eq!(decoded, batch);
     assert_eq!(policy, AckPolicy::ClickHouseConfirmed);
@@ -109,6 +113,14 @@ fn roundtrip_preserves_retained_budget_at_vector_and_string_growth_boundaries() 
                 .unwrap()
                 .len();
             let encoded = encode_request(&batch, AckPolicy::Enqueued, &limits).unwrap();
+            assert_eq!(encoded.capacity(), encoded.len());
+            assert_eq!(
+                encoded,
+                encode_wire_request(&request(&batch, AckPolicy::Enqueued)).unwrap()
+            );
+            let mut too_short = limits.clone();
+            too_short.max_encoded_bytes -= 1;
+            assert!(encode_request(&batch, AckPolicy::Enqueued, &too_short).is_err());
             let (decoded, _) = decode_request(&encoded, &limits).unwrap();
             assert_eq!(decoded, batch);
             assert!(decoded.estimated_bytes() <= batch.estimated_bytes());

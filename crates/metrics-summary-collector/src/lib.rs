@@ -330,6 +330,23 @@ enum Completion {
     Written,
     Dropped { unknown: bool, message: String },
 }
+fn fingerprint(batch: &Batch) -> Result<[u8; 32], metrics_summary_protocol::ProtocolError> {
+    struct Output(Sha256);
+    impl std::io::Write for Output {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut output = Output(Sha256::new());
+    metrics_summary_protocol::write_canonical_request(batch, AckPolicy::Enqueued, &mut output)?;
+    Ok(output.0.finalize().into())
+}
+
 struct Entry {
     fingerprint: [u8; 32],
     completion: watch::Sender<Completion>,
@@ -765,15 +782,12 @@ impl Collector {
             );
         }
         // Canonical model encoding excludes requested ACK level; retries may ask for stronger confirmation.
-        let canonical = match metrics_summary_protocol::encode_wire_request(
-            &metrics_summary_protocol::request(&batch, AckPolicy::Enqueued),
-        ) {
+        let fingerprint = match fingerprint(&batch) {
             Ok(bytes) => bytes,
             Err(error) => {
                 return self.reject(Some(id), policy, Status::Invalid, &error.to_string());
             }
         };
-        let fingerprint: [u8; 32] = Sha256::digest(canonical).into();
         let admission = {
             let mut state = self.shared().state.lock().unwrap();
             if Instant::now() >= deadline {
