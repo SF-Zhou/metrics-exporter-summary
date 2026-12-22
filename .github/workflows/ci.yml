@@ -9,7 +9,7 @@ jobs:
     runs-on: ubuntu-24.04
     strategy:
       matrix:
-        rust: ["1.95.0", stable]
+        rust: ["1.100.0", stable]
     env:
       RUST_TOOLCHAIN: ${{ matrix.rust }}
     steps:

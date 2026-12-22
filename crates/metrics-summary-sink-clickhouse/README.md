@@ -19,4 +19,4 @@ bounds, delivery semantics, examples and integration tests.
 
 [API documentation](https://docs.rs/metrics-summary-sink-clickhouse).
 
-Rust 1.95 or newer. Licensed under either MIT or Apache-2.0 at your option.
+Rust 1.100 or newer. Licensed under either MIT or Apache-2.0 at your option.

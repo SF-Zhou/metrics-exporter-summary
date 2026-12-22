@@ -40,4 +40,4 @@ limits, ClickHouse schema, TLS termination and operations.
 
 [API documentation](https://docs.rs/metrics-exporter-summary).
 
-Rust 1.95 or newer. Licensed under either MIT or Apache-2.0 at your option.
+Rust 1.100 or newer. Licensed under either MIT or Apache-2.0 at your option.
