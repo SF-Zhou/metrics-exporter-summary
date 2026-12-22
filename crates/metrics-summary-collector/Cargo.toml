@@ -15,11 +15,13 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["http", "self-metrics"]
+default = ["http", "self-metrics", "foldhash"]
+foldhash = ["dep:foldhash", "metrics-summary-protocol/foldhash", "metrics-summary-sink-clickhouse/foldhash"]
 self-metrics = ["dep:metrics-exporter-summary", "dep:once_cell"]
 http = ["dep:axum", "dep:hyper", "dep:hyper-util", "dep:tower"]
 tcp = []
 [dependencies]
+foldhash = { workspace = true, optional = true }
 metrics-exporter-summary = { workspace = true, optional = true }
 once_cell = { workspace = true, optional = true }
 metrics-summary-core.workspace = true
@@ -42,7 +44,7 @@ tracing-subscriber.workspace = true
 [dev-dependencies]
 metrics-exporter-summary.workspace = true
 metrics-summary-sink-memory.workspace = true
-metrics-summary-sink-remote = { workspace = true, features = ["tcp"] }
+metrics-summary-sink-remote = { workspace = true, features = ["http", "tcp"] }
 uuid.workspace = true
 reqwest.workspace = true
 [lints]

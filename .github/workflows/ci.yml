@@ -23,6 +23,12 @@ jobs:
         run: cargo +stable fmt --all -- --check
       - name: Tests
         run: cargo +"$RUST_TOOLCHAIN" test --workspace --all-features --locked
+      - name: Standard hashing for incoming batches with local self-metrics
+        run: |
+          cargo +"$RUST_TOOLCHAIN" tree -p metrics-summary-collector --no-default-features --features http,self-metrics \
+            --locked -e normal -i metrics-summary-core --depth 0 --format '{f}' | grep -Fx recorder
+          cargo +"$RUST_TOOLCHAIN" test -p metrics-summary-core -p metrics-summary-protocol --no-default-features --locked
+          cargo +"$RUST_TOOLCHAIN" test -p metrics-summary-collector --no-default-features --features http,self-metrics --locked
       - name: Lints and examples
         run: cargo +"$RUST_TOOLCHAIN" clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: Optional transport feature combinations

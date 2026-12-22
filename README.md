@@ -217,6 +217,14 @@ cargo build --release -p metrics-summary-collector --all-features
 target/release/metrics-summary-collector --config deploy/collector/collector.toml --check-config
 ```
 
+The local recorder always uses foldhash for registry lookups and batch checks.
+The default `foldhash` feature in the collector, protocol, sinks and core assumes
+trusted batch producers. For untrusted senders, build the collector with
+`--no-default-features --features http,tcp,self-metrics` to use the standard
+library hasher for incoming series, metric IDs and batch IDs. Cargo combines
+features, so library users must disable `metrics-summary-core/foldhash` on
+every dependency path.
+
 Never put tokens or database passwords in URLs or version-controlled configuration.
 Supply secrets using `METRICS_COLLECTOR_TOKEN` and `CLICKHOUSE_PASSWORD`. The
 collector can listen on any configured address; the template serves direct HTTP

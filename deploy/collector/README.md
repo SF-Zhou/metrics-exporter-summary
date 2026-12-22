@@ -2,6 +2,18 @@
 
 Build `cargo build --release -p metrics-summary-collector --features tcp`. Apply the ClickHouse DDL under `deploy/clickhouse/` before starting the service. Validate the supplied configuration with `metrics-summary-collector --config deploy/collector/collector.toml --check-config`.
 
+Default builds assume trusted senders and use `foldhash` for incoming series,
+metric IDs and batch IDs. If senders can choose untrusted keys, use the standard
+library's randomized hasher for ingestion while keeping both transports and
+the local self-monitoring recorder.
+
+```sh
+cargo build --release -p metrics-summary-collector --no-default-features --features http,tcp,self-metrics
+```
+
+The local recorder always uses foldhash. The SHA-256 content fingerprint,
+authentication and validation rules are unchanged.
+
 Listeners are opt-in: specify at least one of `http_listen` or `tcp_listen` at the top level of the TOML file. An omitted listener is disabled. The supplied template enables direct HTTP on `0.0.0.0:9091`; uncomment `tcp_listen = "0.0.0.0:9092"` to enable both. You can bind any configured address, including a private IP or loopback. For a TCP-only service, remove `http_listen`, set `tcp_listen`, and build with `cargo build --release -p metrics-summary-collector --no-default-features --features tcp`. HTTP-only builds use the default features. Configuring a listener whose Cargo feature is disabled fails validation. A TCP-only service has no HTTP health or diagnostics endpoints.
 
 Set `METRICS_COLLECTOR_TOKEN` and optionally `CLICKHOUSE_PASSWORD` using the service manager's credential or secret facility, then start `metrics-summary-collector --config /etc/metrics-summary/collector.toml`. The process requires a bearer token. SIGINT/SIGTERM stops admission and drains accepted batches within `shutdown_timeout_ms`; a nonzero exit and structured shutdown report indicate dropped or still unconfirmed batches. Increasing shutdown time cannot replace durable storage.
