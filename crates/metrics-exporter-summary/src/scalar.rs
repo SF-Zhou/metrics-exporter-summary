@@ -57,7 +57,7 @@ impl Scalar {
         }
     }
 
-    pub fn seal_on_failure(&self) {
+    pub fn seal(&self) {
         match self {
             Self::Counter(counter) => counter.seal_locked(&mut counter.slow.lock()),
             Self::Gauge(gauge) => gauge.seal_locked(&mut gauge.slow.lock()),
@@ -65,13 +65,13 @@ impl Scalar {
         }
     }
 
-    pub fn sample(&self, closing: bool) -> Option<MetricValue> {
+    pub fn sample(&self) -> Option<MetricValue> {
         match self {
             Self::Counter(counter) => Some(MetricValue::CounterDelta {
-                delta_value: counter.sample(closing),
+                delta_value: counter.sample(),
             }),
             Self::Gauge(gauge) => gauge
-                .sample(closing)
+                .sample()
                 .map(|current_value| MetricValue::GaugeSnapshot { current_value }),
             Self::Starts(counts) => Some(MetricValue::CounterDelta {
                 delta_value: counts.drain_starts(),
@@ -163,11 +163,8 @@ impl AtomicCounter {
         }
     }
 
-    fn sample(&self, closing: bool) -> u64 {
+    fn sample(&self) -> u64 {
         let mut slow = self.slow.lock();
-        if closing {
-            self.seal_locked(&mut slow);
-        }
         // Even if delivery later fails, drained increments never enter another window.
         if self.pending.load(Ordering::Relaxed) == COUNTER_SEALED {
             return std::mem::take(&mut slow.pending);
@@ -276,12 +273,7 @@ impl AtomicGauge {
         }
     }
 
-    fn sample(&self, closing: bool) -> Option<i64> {
-        if closing {
-            let mut slow = self.slow.lock();
-            self.seal_locked(&mut slow);
-            return *slow;
-        }
+    fn sample(&self) -> Option<i64> {
         let raw = self.word.load(Ordering::Acquire);
         if raw != GAUGE_SEALED {
             decode_gauge(raw)

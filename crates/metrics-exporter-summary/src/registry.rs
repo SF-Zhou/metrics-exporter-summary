@@ -180,6 +180,12 @@ impl Shared {
             self.lifecycle
                 .compare_exchange(RUNNING, CLOSING, Ordering::AcqRel, Ordering::Acquire);
     }
+    pub fn seal_scalars(&self) {
+        let series: Vec<_> = self.registry.lock().series.values().cloned().collect();
+        for series in series {
+            series.scalar.seal();
+        }
+    }
     pub fn finish(&self) {
         let registry = std::mem::take(&mut *self.registry.lock());
         // Also synchronize a failure shutdown with in-progress shard reservations.
