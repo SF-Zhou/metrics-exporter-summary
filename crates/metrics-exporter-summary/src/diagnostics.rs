@@ -32,6 +32,8 @@ pub struct DiagnosticsSnapshot {
     pub unit_conflicts: u64,
     /// Histogram record attempts rejected because no shard capacity was available.
     pub shards_rejected: u64,
+    /// Full buffers compressed inline because background capacity was unavailable.
+    pub compression_fallbacks: u64,
     /// Registration, description, or observation attempts after admission closed.
     pub closing_rejections: u64,
     /// Histogram observations rejected when thread-local shard state was unavailable.
@@ -133,6 +135,7 @@ diagnostics!(
     descriptions_rejected,
     unit_conflicts,
     shards_rejected,
+    compression_fallbacks,
     closing_rejections,
     tls_rejections,
     collected_batches,

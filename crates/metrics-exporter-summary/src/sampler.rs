@@ -119,9 +119,21 @@ fn summarize(shards: Vec<Accumulator>, compression: usize) -> Result<MetricValue
         }
         min = min.min(shard.min);
         max = max.max(shard.max);
-        if let Some(digest) = shard.digest {
+        let background = shard.background.map(|target| {
+            Arc::try_unwrap(target)
+                .expect("compressor fence completed")
+                .into_inner()
+        });
+        let digest = match (shard.digest, background) {
+            (Some(inline), worker) => {
+                digests.extend(worker);
+                Some(*inline)
+            }
+            (None, worker) => worker,
+        };
+        if let Some(digest) = digest {
             digests.push(if shard.pending.is_empty() {
-                *digest
+                digest
             } else {
                 digest.merge_unsorted(shard.pending)
             });
@@ -208,6 +220,9 @@ fn collect(runtime: &Runtime, previous_finished: &mut Instant, losses: &mut Loss
         if let Some(value) = series.scalar.sample() {
             rows.push(series.row(value));
         }
+    }
+    if let Some(compressor) = &shared.compressor {
+        compressor.fence();
     }
     for series in &series {
         let Some(shards) = series

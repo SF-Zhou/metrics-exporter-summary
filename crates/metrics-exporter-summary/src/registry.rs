@@ -1,4 +1,5 @@
 use crate::{
+    compression::Compressor,
     config::BuildError,
     control::Control,
     diagnostics::{add, Diagnostics},
@@ -100,6 +101,7 @@ impl Builder {
             source: self.source,
             session,
             started_at,
+            compressor: Compressor::start(&self.config)?,
             config: self.config,
             clock: self.clock,
             registry: Mutex::new(Registry {
@@ -139,6 +141,7 @@ pub(crate) struct Shared {
     pub session: Uuid,
     pub started_at: Instant,
     pub config: Config,
+    pub compressor: Option<Compressor>,
     pub clock: Arc<dyn crate::Clock>,
     pub registry: Mutex<Registry>,
     pub lifecycle: AtomicU8,
@@ -181,6 +184,9 @@ impl Shared {
         // Also synchronize a failure shutdown with in-progress shard reservations.
         for producer in registry.producers.values() {
             producer.synchronize();
+        }
+        if let Some(compressor) = &self.compressor {
+            compressor.stop();
         }
         self.diagnostics.active_shards.store(0, Ordering::Relaxed);
         self.diagnostics

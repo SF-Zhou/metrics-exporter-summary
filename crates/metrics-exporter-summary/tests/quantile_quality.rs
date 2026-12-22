@@ -257,6 +257,7 @@ fn sparse_tails_cross_chunks_and_mix_with_compressed_producers() {
         .unwrap()
         .config(Config {
             collect_interval: None,
+            compression_blocks: 2,
             ..Default::default()
         })
         .build(sink)

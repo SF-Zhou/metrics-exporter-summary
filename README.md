@@ -276,9 +276,18 @@ pending batches and request concurrency when sizing the collector.
 Invalid floating inputs and overflowing scalar updates are rejected, preserving
 the previous state. Histogram statistics that become invalid only during shard
 merging are dropped as one complete metric window, with explicit sample loss.
-`record_many` is an O(n) compatibility implementation. Compression runs under the
-producer's directory lock. Each recording thread uses a paged histogram index.
-The sampler visits only active shards and releases the lock every 32 swaps.
+Each recording thread uses a paged histogram index. The sampler visits active
+shards and releases the lock every 32 swaps. `record_many` looks up the producer
+once, checking each addition and yielding after at most 64 observations or one
+full buffer.
+
+Set `Config::compression_blocks` above zero to move full buffers to one dedicated
+worker. The recorder preallocates that many spare buffers across all producers.
+If the pool is busy, the caller compresses inline and increments
+`compression_fallbacks`. Flush and shutdown wait for the window's submitted
+blocks. The default is zero (inline), which avoids an extra thread and queue
+contention at high producer counts. Measure both modes with the
+[recording benchmark](docs/BENCHMARKS.md#recording-cost).
 
 Read `Control::diagnostics()` out of band. Alert on dropped samples/batches,
 registration or shard rejections, write failures, oldest collector backlog and
