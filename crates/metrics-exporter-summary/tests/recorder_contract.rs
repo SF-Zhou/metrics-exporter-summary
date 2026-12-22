@@ -394,6 +394,33 @@ fn each_active_shard_is_swapped_once_even_during_registration_and_exit() {
 }
 
 #[test]
+fn repeated_observations_account_for_every_rejection() {
+    let (recorder, control, reader) = setup(Config {
+        max_shards: 1,
+        buffer_capacity: 17,
+        ..Default::default()
+    });
+    let (first, second) = metrics::with_local_recorder(&recorder, || {
+        (metrics::histogram!("first"), metrics::histogram!("second"))
+    });
+    first.record_many(f64::INFINITY, 101);
+    first.record_many(f64::MAX, 73);
+    second.record_many(1.0, 201);
+    thread::scope(|scope| {
+        scope.spawn(|| second.record_many(1.0, 100));
+    });
+    assert!(control.shutdown(WAIT).unwrap().is_success());
+    second.record_many(1., 67);
+    let diagnostics = control.diagnostics();
+    assert_eq!(diagnostics.accepted_histogram_samples, 1);
+    assert_eq!(diagnostics.invalid_samples, 101);
+    assert_eq!(diagnostics.arithmetic_overflows, 72);
+    assert_eq!(diagnostics.shards_rejected, 301);
+    assert_eq!(diagnostics.closing_rejections, 67);
+    assert_eq!(histogram_totals(&reader), (1, f64::MAX));
+}
+
+#[test]
 fn record_many_invalid_values_and_arithmetic_overflow_preserve_valid_state() {
     let (recorder, control, reader) = setup(Config::default());
     metrics::with_local_recorder(&recorder, || {

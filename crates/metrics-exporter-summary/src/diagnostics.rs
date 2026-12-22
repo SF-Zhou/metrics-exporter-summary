@@ -97,7 +97,7 @@ impl StripedCounter {
     #[inline]
     pub(crate) fn add(&self, stripe_key: u64, value: u64) {
         let idx = (stripe_key as usize) & (ACCEPTED_STRIPES - 1);
-        // Increments are +1 per admitted sample, so per-stripe overflow is unreachable
+        // Each admitted sample contributes one, so per-stripe overflow is unreachable
         // in practice; `sum()` still folds with `saturating_add`.
         self.stripes[idx].0.fetch_add(value, Ordering::Relaxed);
     }

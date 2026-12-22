@@ -1,6 +1,6 @@
 use crate::{
     diagnostics::add,
-    registry::{Series, Shared},
+    registry::{is_suppressed, Series, Shared},
 };
 use hashbrown::HashMap;
 use metrics::HistogramFn;
@@ -54,7 +54,7 @@ struct Directory {
 
 impl Directory {
     #[cold]
-    fn insert(&mut self, handle: &HistogramHandle) -> Option<()> {
+    fn insert(&mut self, handle: &HistogramHandle, observations: u64) -> Option<()> {
         let shared = &handle.shared;
         if shared
             .diagnostics
@@ -64,7 +64,7 @@ impl Directory {
             })
             .is_err()
         {
-            add(&shared.diagnostics.shards_rejected, 1);
+            add(&shared.diagnostics.shards_rejected, observations);
             return None;
         }
         let index = handle.series.histogram_index.expect("histogram handle");
@@ -82,10 +82,14 @@ impl Directory {
         self.pages.get_mut(index / PAGE_SIZE)?.as_mut()?[index % PAGE_SIZE].as_deref_mut()
     }
 
-    fn activate(&mut self, handle: &HistogramHandle) -> Option<&mut Accumulator> {
+    fn activate(
+        &mut self,
+        handle: &HistogramHandle,
+        observations: u64,
+    ) -> Option<&mut Accumulator> {
         let index = handle.series.histogram_index.expect("histogram handle");
         if self.get(index).is_none() {
-            self.insert(handle)?;
+            self.insert(handle, observations)?;
         }
         let Self { pages, active, .. } = self;
         let shard = pages[index / PAGE_SIZE].as_mut().unwrap()[index % PAGE_SIZE]
@@ -164,10 +168,10 @@ pub(crate) struct HistogramHandle {
     pub series: Arc<Series>,
 }
 impl HistogramHandle {
-    fn producer(&self) -> Option<Arc<Producer>> {
+    fn producer(&self, observations: u64) -> Option<Arc<Producer>> {
         let result = THREAD_STATE.try_with(|cell| {
             let Ok(mut tls) = cell.try_borrow_mut() else {
-                add(&self.shared.diagnostics.tls_rejections, 1);
+                add(&self.shared.diagnostics.tls_rejections, observations);
                 return None;
             };
             if let Some(producer) = tls
@@ -179,33 +183,33 @@ impl HistogramHandle {
             }
             tls.sessions
                 .retain(|_, producer| producer.strong_count() != 0);
-            let producer = self.attach()?;
+            let producer = self.attach(observations)?;
             tls.sessions
                 .insert(self.shared.session, Arc::downgrade(&producer));
             Some(producer)
         });
         result.unwrap_or_else(|_| {
-            add(&self.shared.diagnostics.tls_rejections, 1);
+            add(&self.shared.diagnostics.tls_rejections, observations);
             None
         })
     }
 
     #[cold]
-    fn attach(&self) -> Option<Arc<Producer>> {
+    fn attach(&self, observations: u64) -> Option<Arc<Producer>> {
         let mut registry = self.shared.registry.lock();
         if !self.shared.running() {
-            add(&self.shared.diagnostics.closing_rejections, 1);
+            add(&self.shared.diagnostics.closing_rejections, observations);
             return None;
         }
         let id = registry.next_producer_id;
         let Some(next) = id.checked_add(1) else {
-            add(&self.shared.diagnostics.tls_rejections, 1);
+            add(&self.shared.diagnostics.tls_rejections, observations);
             return None;
         };
         // Reserve a first shard before publishing the producer. Rejected writes
         // cannot accumulate empty directories outside max_shards.
         let mut directory = Directory::default();
-        directory.insert(self)?;
+        directory.insert(self, observations)?;
         let producer = Arc::new(Producer {
             id,
             ended: AtomicBool::new(false),
@@ -215,57 +219,74 @@ impl HistogramHandle {
         registry.producers.insert(id, producer.clone());
         Some(producer)
     }
-}
-impl HistogramFn for HistogramHandle {
-    fn record(&self, value: f64) {
-        if !self.shared.can_record() {
+
+    #[inline]
+    fn record_values(&self, value: f64, mut remaining: usize) {
+        if remaining == 0 || is_suppressed() {
+            return;
+        }
+        let diagnostics = &self.shared.diagnostics;
+        if !self.shared.running() {
+            add(&diagnostics.closing_rejections, remaining as u64);
             return;
         }
         if !value.is_finite() {
-            // N.B. Unsynchronized with `close_admission()`: a concurrent nonfinite call at shutdown
-            // may increment `invalid_samples` without affecting exported samples or batches.
-            add(&self.shared.diagnostics.invalid_samples, 1);
+            add(&diagnostics.invalid_samples, remaining as u64);
             return;
         }
-        let Some(producer) = self.producer() else {
+        let Some(producer) = self.producer(remaining as u64) else {
             return;
         };
-        let mut directory = producer.directory.lock();
-        if !self.shared.running() {
-            add(&self.shared.diagnostics.closing_rejections, 1);
-            return;
+        let capacity = self.shared.config.buffer_capacity;
+        while remaining > 0 {
+            let mut directory = producer.directory.lock();
+            if !self.shared.running() {
+                add(&diagnostics.closing_rejections, remaining as u64);
+                return;
+            }
+            let Some(state) = directory.activate(self, remaining as u64) else {
+                return;
+            };
+            // Keep the same addition order as record(). Yield to the sampler
+            // after at most 64 values or one full buffer, whichever comes first.
+            let chunk = remaining.min(64).min(capacity - state.pending.len());
+            let mut accepted = 0;
+            for _ in 0..chunk {
+                let sum = state.sum + value;
+                if !sum.is_finite() || state.count >= MAX_EXACT_DIGEST_COUNT {
+                    // The rest of this chunk repeats the same rejected addition.
+                    add(&diagnostics.arithmetic_overflows, (chunk - accepted) as u64);
+                    break;
+                }
+                state.sum = sum;
+                state.count += 1;
+                accepted += 1;
+            }
+            if accepted != 0 {
+                if state.pending.capacity() == 0 {
+                    state.pending.reserve_exact(capacity);
+                }
+                state.pending.resize(state.pending.len() + accepted, value);
+                state.min = state.min.min(value);
+                state.max = state.max.max(value);
+                if state.pending.len() == capacity {
+                    state.compress(self.shared.config.digest_compression);
+                }
+                diagnostics
+                    .accepted_histogram_samples
+                    .add(producer.id, accepted as u64);
+            }
+            remaining -= chunk;
         }
-        let Some(state) = directory.activate(self) else {
-            return;
-        };
-        let sum = state.sum + value;
-        if !sum.is_finite() || state.count >= MAX_EXACT_DIGEST_COUNT {
-            add(&self.shared.diagnostics.arithmetic_overflows, 1);
-            return;
-        }
-        if state.pending.capacity() == 0 {
-            state
-                .pending
-                .reserve_exact(self.shared.config.buffer_capacity);
-        }
-        state.pending.push(value);
-        state.count += 1;
-        state.sum = sum;
-        state.min = state.min.min(value);
-        state.max = state.max.max(value);
-        if state.pending.len() >= self.shared.config.buffer_capacity {
-            state.compress(self.shared.config.digest_compression);
-        }
-        self.shared
-            .diagnostics
-            .accepted_histogram_samples
-            .add(producer.id, 1);
     }
+}
+
+impl HistogramFn for HistogramHandle {
+    fn record(&self, value: f64) {
+        self.record_values(value, 1);
+    }
+
     fn record_many(&self, value: f64, count: usize) {
-        // Explicitly O(n), matching metrics' default semantics, with lock release
-        // between observations so a large call cannot monopolize a shutdown barrier.
-        for _ in 0..count {
-            self.record(value);
-        }
+        self.record_values(value, count);
     }
 }
