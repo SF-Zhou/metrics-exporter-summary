@@ -1,24 +1,22 @@
-//! METRICS_COLLECTOR_URL=http://collector.example/v1/batches
-//! Use https:// for TLS, or tcp://10.0.0.8:9092 with the tcp feature for direct TCP.
+//! Set METRICS_COLLECTOR_URL to http://10.0.0.8:9091/v1/batches or tcp://10.0.0.8:9091.
+//! Use https:// to connect through a TLS proxy.
 //! METRICS_COLLECTOR_TOKEN is read from the environment and never logged.
 use metrics_exporter_summary::{metrics, Builder, Config};
 use metrics_summary_sink_remote::{AckPolicy, Endpoint, RemoteConfig, RemoteSink};
 use std::time::Duration;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let address = std::env::var("METRICS_COLLECTOR_URL")?;
-    #[cfg(feature = "tcp")]
-    let endpoint = if let Some(address) = address.strip_prefix("tcp://") {
-        Endpoint::Tcp(address.parse()?)
-    } else {
-        Endpoint::Http(address)
+    let endpoint = match address.strip_prefix("tcp://") {
+        Some(socket) => Endpoint::Tcp(socket.parse()?),
+        None => Endpoint::Http(address),
     };
-    #[cfg(not(feature = "tcp"))]
-    let endpoint = Endpoint::Http(address);
     let mut remote = RemoteConfig::new(endpoint);
     remote.bearer_token = Some(std::env::var("METRICS_COLLECTOR_TOKEN")?);
-    remote.tls_ca_pem = std::env::var_os("METRICS_COLLECTOR_CA_FILE")
-        .map(std::fs::read)
-        .transpose()?;
+    if let Endpoint::Http(_) = &remote.endpoint {
+        remote.tls_ca_pem = std::env::var_os("METRICS_COLLECTOR_CA_FILE")
+            .map(std::fs::read)
+            .transpose()?;
+    }
     remote.ack_policy = match std::env::var("METRICS_ACK_POLICY").as_deref() {
         Ok("confirmed") => AckPolicy::ClickHouseConfirmed,
         Ok("enqueued") | Err(_) => AckPolicy::Enqueued,

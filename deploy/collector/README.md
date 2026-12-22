@@ -1,6 +1,39 @@
 # Collector deployment
 
-Build `cargo build --release -p metrics-summary-collector --features tcp`. Apply the ClickHouse DDL under `deploy/clickhouse/` before starting the service. Validate the supplied configuration with `metrics-summary-collector --config deploy/collector/collector.toml --check-config`.
+## Build and configure
+
+Build from this checkout to use the shared listener. For the published
+`0.1.0-rc.1` binary, follow the [versioned deployment guide](https://github.com/SF-Zhou/metrics-exporter-summary/blob/v0.1.0-rc.1/deploy/collector/README.md).
+
+```sh
+cargo build --release -p metrics-summary-collector
+target/release/metrics-summary-collector --config deploy/collector/collector.toml --check-config
+```
+
+The collector accepts HTTP/1 and framed TCP on the same socket.
+Set one top-level address in [collector.toml](collector.toml).
+
+```toml
+listen = "0.0.0.0:9091"
+```
+
+Use a private IP or loopback to restrict the bind address. When upgrading,
+replace `http_listen` and `tcp_listen` with `listen` and update clients,
+port mappings and proxies to use the chosen port. On the collector host,
+the [remote example](../../crates/metrics-summary-sink-remote/examples/remote.rs)
+accepts either of these values for `METRICS_COLLECTOR_URL`.
+
+| Protocol | Example URL |
+| --- | --- |
+| HTTP | `http://127.0.0.1:9091/v1/batches` |
+| TCP | `tcp://127.0.0.1:9091` |
+
+The collector identifies the protocol once per connection. Framed TCP starts
+with `MXS1`. Both protocols share the connection and request limits, the
+ingestion token and the pending batch queue. The collector and remote sink
+always include HTTP and TCP. Building the collector with `--no-default-features`
+disables `foldhash` and `self-metrics`. The public HTTP probes and authenticated
+`/diagnostics` remain available on the shared port.
 
 Default builds assume trusted senders and use `foldhash` for incoming series,
 metric IDs and batch IDs. If senders can choose untrusted keys, use the standard
@@ -8,21 +41,26 @@ library's randomized hasher for ingestion while keeping both transports and
 the local self-monitoring recorder.
 
 ```sh
-cargo build --release -p metrics-summary-collector --no-default-features --features http,tcp,self-metrics
+cargo build --release -p metrics-summary-collector --no-default-features --features self-metrics
 ```
 
 The local recorder always uses foldhash. The SHA-256 content fingerprint,
 authentication and validation rules are unchanged.
 
-Listeners are opt-in: specify at least one of `http_listen` or `tcp_listen` at the top level of the TOML file. An omitted listener is disabled. The supplied template enables direct HTTP on `0.0.0.0:9091`; uncomment `tcp_listen = "0.0.0.0:9092"` to enable both. You can bind any configured address, including a private IP or loopback. For a TCP-only service, remove `http_listen`, set `tcp_listen`, and build with `cargo build --release -p metrics-summary-collector --no-default-features --features tcp`. HTTP-only builds use the default features. Configuring a listener whose Cargo feature is disabled fails validation. A TCP-only service has no HTTP health or diagnostics endpoints.
+## Start and stop the service
 
-Set `METRICS_COLLECTOR_TOKEN` and optionally `CLICKHOUSE_PASSWORD` using the service manager's credential or secret facility, then start `metrics-summary-collector --config /etc/metrics-summary/collector.toml`. The process requires a bearer token. SIGINT/SIGTERM stops admission and drains accepted batches within `shutdown_timeout_ms`; a nonzero exit and structured shutdown report indicate dropped or still unconfirmed batches. Increasing shutdown time cannot replace durable storage.
+Apply the [ClickHouse schema](../clickhouse/README.md) first. Set
+`METRICS_COLLECTOR_TOKEN` and optionally `CLICKHOUSE_PASSWORD` through the
+service manager, then start `metrics-summary-collector --config /etc/metrics-summary/collector.toml`.
+SIGINT or SIGTERM stops admission and drains accepted batches within
+`shutdown_timeout_ms`. A nonzero exit and structured shutdown report indicate
+dropped or still unconfirmed batches.
 
 HTTP ingestion is `POST /v1/batches` with `Content-Type: application/msgpack` and `Authorization: Bearer <token>`. Requests and ACKs use MessagePack with fixed array layouts. Wire v1 rejects compression; histogram fields retain exact `f64` values, and integer fields retain their full signed or unsigned precision. `/healthz` reports process liveness; `/readyz` rejects closing instances. Authenticated `/diagnostics` reports accepted, confirmed, dropped, retries, pending bytes, and oldest pending age. Alert on increasing dropped counts and sustained pending age. Do not interpret Enqueued ACKs as database confirmation.
 
 Each batch carries `timestamp` (signed Unix nanoseconds at collection completion) and `duration_ns` (unsigned monotonic elapsed nanoseconds since the previous collection completed, or since recorder creation for the first collection). A zero duration is valid. The duration describes the statistical interval, not scan, upload, or database execution time. Collector grouping and retries preserve both values; changing either while reusing a batch identity is rejected as conflicting content. Storage maps timestamp to whole-second `TIMESTAMP` and omits duration, batch IDs and source sequence.
 
-Applications can connect directly over HTTP, for example `http://collector.internal:9091/v1/batches`, or over TCP to the configured socket address. Bearer authentication is required for either transport. Plain HTTP and TCP transmit the token and metrics without encryption. TLS is an optional deployment choice: put an HTTPS terminator in front of the collector or use a TCP TLS tunnel when encryption is needed. The collector has no built-in server TLS. HTTPS clients verify the certificate chain and hostname, including when a private CA is configured; HTTP redirect following is disabled.
+Bearer authentication is required for either transport. Plain HTTP and TCP transmit the token and metrics without encryption. TLS is an optional deployment choice: put an HTTPS terminator in front of the collector or use a TCP TLS tunnel when encryption is needed. The collector has no built-in server TLS. HTTPS clients verify the certificate chain and hostname, including when a private CA is configured; HTTP redirect following is disabled.
 
 When using a proxy, forward the Authorization header unchanged and align connection, body-size and timeout limits with the collector. Disable request-body buffering or bound its disk and memory use. A proxy on the same host can forward to a collector bound to loopback; a separate proxy can use the collector's private address. The supplied TCP TLS templates additionally authenticate client certificates and connect the remote sink to a local tunnel socket.
 
@@ -42,22 +80,38 @@ TCP v1 starts with `MXS1`, a big-endian u16 bearer-token byte length and token b
 
 `metrics-summary-collector.service` is a systemd template using a dynamic unprivileged user and a read-only filesystem. Install the executable under `/usr/local/bin`, the TOML under `/etc/metrics-summary`, and a root-owned mode-0600 environment file containing secrets. Adjust `TimeoutStopSec` if you change the collector shutdown budget. The binary uses two Tokio network threads; storage concurrency remains configurable through dedicated writer threads.
 
-The optional `haproxy-server.cfg` terminates HTTPS on 9443 and mutually authenticated TCP TLS on 9444. Its backends use loopback collector sockets; bind the collector to `127.0.0.1:9091` and, if enabled, `127.0.0.1:9092` for this local proxy layout. `haproxy-tcp-client.cfg` provides the sending host's local TCP tunnel on 19092, verifies the collector certificate chain and hostname, and presents a client certificate. Replace example DNS names/certificate paths, provision private keys with mode 0600, and run `haproxy -c -f <config>` before reload. Enable `tcp_listen` and the Cargo `tcp` feature when using the TCP frontend. The HTTPS sender can connect to `https://collector.example.internal:9443/v1/batches` if its certificate chains to a trusted root. For a private HTTPS CA, set `RemoteConfig.tls_ca_pem` or the remote example's `METRICS_COLLECTOR_CA_FILE`; certificate and hostname verification stay enabled. The remote client connects directly to its configured endpoint and does not inherit environment HTTP proxy settings. Retain bearer authentication through both transports. Proxy timeout values must exceed the selected client/collector confirmation budget; update them together when adjusting defaults.
+## TLS and container deployment
+
+The optional [HAProxy server template](haproxy-server.cfg) terminates HTTPS
+on 9443 and mutually authenticated TCP TLS on 9444. Both backends forward
+plaintext to `listen = "127.0.0.1:9091"` in the same network namespace.
+Keep bearer authentication enabled through both frontends.
+
+- HTTP clients use `https://collector.example.internal:9443/v1/batches`.
+  For a private CA, set `RemoteConfig.tls_ca_pem` or the remote example's
+  `METRICS_COLLECTOR_CA_FILE`. Certificate and hostname verification remain
+  enabled. The client ignores environment HTTP proxy settings.
+- The [TCP client template](haproxy-tcp-client.cfg) provides a local tunnel on
+  `127.0.0.1:19092` on the sending host. It verifies the collector certificate
+  chain and hostname and presents a client certificate.
+
+Replace the example DNS names and certificate paths, provision private keys
+with mode 0600, and run `haproxy -c -f <config>` before reload. Set proxy
+timeouts above the client and collector confirmation budgets.
 
 Readiness returns 503 during shutdown or when the pending batch/byte budget is exhausted; it indicates capacity to accept work, not database durability. Liveness only confirms that the process serves requests. Diagnostics and ingestion require the bearer token; probe liveness without placing secrets in URLs. Keep environment files and proxy keys out of source control, readable only by the service manager or relevant service identity. The proxy must not log Authorization headers.
 
-For direct container access, bind the collector to `0.0.0.0:9091` and publish the port with Docker `-p 9091:9091`; publish `9092:9092` as well when TCP is enabled. Supply the TOML and bearer token to the container. With an optional TLS proxy, either share a network namespace and use loopback backends (for example Kubernetes sidecars or Docker `--network container:<collector>`), or place the containers on a shared network and point the proxy at the collector's container address. In the latter layout, bind the collector to `0.0.0.0` or its container interface. A listener bound to container loopback is reachable only within that network namespace; port publishing does not change that. Publish the proxy's TLS ports when TLS is the chosen client entry point.
+For direct container access, bind the collector to `0.0.0.0:9091` and publish both protocols with a single Docker port mapping `-p 9091:9091`. Supply the TOML and bearer token to the container. With an optional TLS proxy, either share a network namespace and use loopback backends (for example Kubernetes sidecars or Docker `--network container:<collector>`), or place the containers on a shared network and point the proxy at the collector's container address. In the latter layout, bind the collector to `0.0.0.0` or its container interface. A listener bound to container loopback is reachable only within that network namespace; port publishing does not change that. Publish the proxy's TLS ports when TLS is the chosen client entry point.
 
 `/diagnostics` retains `last_write_error` (wall-clock milliseconds, retry class, commit uncertainty, and a controlled reason limited to 1024 UTF-8 bytes) across later recovery. `last_confirmed_unix_ms` tracks the most recent successful group. These fields help distinguish schema, authentication, timeout, and capacity problems after Enqueued ACKs. Built-in ClickHouse errors never include database response bodies or credential-bearing URLs; the collector additionally redacts its ingestion bearer token. Custom injected writers must return credential-free errors and honor the supplied deadline. Failure diagnostics use independent state, without calling a Recorder or emitting per-request logs.
 
-The proxy templates were checked with HAProxy 2.8.28. Reproduce the isolated check with `python3 deploy/collector/test-tls.py /absolute/path/to/haproxy`. It creates temporary certificates and loopback listeners, checks both configurations with `haproxy -c`, and verifies HTTPS certificate trust, unchanged Bearer and `application/msgpack` forwarding, oversize request rejection, opaque TCP bytes through mutual TLS, and rejection without a client certificate. Its echo backends do not decode MessagePack or implement collector admission; the Rust integration tests cover actual requests and ACKs. It does not install certificates or change host services.
+The proxy templates were checked with HAProxy 2.8.28. Reproduce the isolated check with `python3 deploy/collector/test-tls.py /absolute/path/to/haproxy`. It creates temporary certificates and loopback listeners, checks both configurations with `haproxy -c`, and verifies HTTPS certificate trust, unchanged Bearer and `application/msgpack` forwarding, oversize request rejection, opaque TCP bytes through mutual TLS, and rejection without a client certificate. Both proxy backends forward to one echo server. Rust integration tests cover MessagePack ingestion and ACKs. It does not install certificates or change host services.
 
 For a private ClickHouse HTTPS certificate authority, set `[clickhouse] ca_file` to a PEM bundle and use an `https://` endpoint. The collector validates the bounded bundle before startup, and the writer keeps certificate and hostname verification enabled.
 
 ## Collector self-monitoring
 
-Default builds include the `self-metrics` Cargo feature. For a TCP-only binary with
-self-monitoring, build with `--no-default-features --features tcp,self-metrics`.
+Default builds include the `self-metrics` Cargo feature.
 To opt in, set `enabled = true` under `[self_metrics]` in [collector.toml](collector.toml)
 and restart the service. Omitting the section disables export.
 The default `interval_ms` is 1000 (range 1000–86400000). Sampling targets
@@ -73,8 +127,7 @@ on its own worker, even when business writes use `async_insert`.
 Samples bypass ingestion, deduplication, grouping and ACKs. Export is best
 effort. Shutdown waits up to one second for the final export within the existing
 `shutdown_timeout_ms` budget. A database outage can leave gaps in these metrics.
-If HTTP is enabled, the authenticated `/diagnostics` endpoint remains available
-independently.
+The authenticated HTTP `/diagnostics` endpoint remains available independently.
 
 All names below use the `collector.` prefix. Counters store per-window increments
 and gauges store snapshots in `counters`. Histograms go to `distributions`.

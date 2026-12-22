@@ -1,16 +1,13 @@
-# Direct HTTP deployment. Export METRICS_COLLECTOR_TOKEN and,
-# if required, CLICKHOUSE_PASSWORD through your secret manager.
-# Configure at least one listener explicitly; omitted listeners are disabled.
+# Use your secret manager to set METRICS_COLLECTOR_TOKEN and any
+# required CLICKHOUSE_PASSWORD.
+# HTTP and framed TCP share one port. Set this address explicitly.
 # Bind a private IP or 127.0.0.1 instead when appropriate for your deployment.
-http_listen = "0.0.0.0:9091"
-# TCP requires cargo build --release --features tcp -p metrics-summary-collector.
-# For TCP only, remove http_listen and build with --no-default-features --features tcp.
-# tcp_listen = "0.0.0.0:9092"
+listen = "0.0.0.0:9091"
 write_concurrency = 2
 shutdown_timeout_ms = 30000
 
 # Send collector.* metrics directly to the same ClickHouse database.
-# Default builds include self-metrics. TCP-only builds can use --features tcp,self-metrics.
+# The default build includes the self-metrics feature.
 # Give collectors on the same host distinct instance names.
 [self_metrics]
 enabled = false

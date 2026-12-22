@@ -1,5 +1,4 @@
 //! Recorder -> HTTP/TCP -> collector -> real ClickHouse. Explicitly opt in.
-#![cfg(all(feature = "http", feature = "tcp"))]
 use metrics_exporter_summary::{metrics, Builder, Config};
 use metrics_summary_collector::{Collector, CollectorConfig};
 use metrics_summary_core::{
@@ -17,6 +16,8 @@ use uuid::Uuid;
 #[cfg(all(unix, feature = "self-metrics"))]
 #[path = "support/collector_process.rs"]
 mod collector_process;
+#[path = "support/loopback.rs"]
+mod loopback;
 #[path = "support/tls_proxy.rs"]
 mod tls_proxy;
 
@@ -123,44 +124,13 @@ fn recorder_http_tcp_both_ack_policies_and_retry_identity_reach_real_clickhouse(
         )],
     )
     .unwrap();
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap();
-    let (http, tcp, stop, handles) = runtime.block_on(async {
-        let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let http = format!("http://{}/v1/batches", http_listener.local_addr().unwrap());
-        let tcp = tcp_listener.local_addr().unwrap();
-        let (stop, rx) = tokio::sync::watch::channel(false);
-        let http_collector = collector.clone();
-        let mut http_rx = rx.clone();
-        let tcp_collector = collector.clone();
-        let mut tcp_rx = rx;
-        let http_handle = tokio::spawn(async move {
-            http_collector
-                .serve_http(http_listener, async move {
-                    let _ = http_rx.changed().await;
-                })
-                .await
-                .unwrap();
-        });
-        let tcp_handle = tokio::spawn(async move {
-            tcp_collector
-                .serve_tcp(tcp_listener, async move {
-                    let _ = tcp_rx.changed().await;
-                })
-                .await
-                .unwrap();
-        });
-        (http, tcp, stop, [http_handle, tcp_handle])
-    });
-
-    let proxy = tls_proxy::Proxy::optional(&http, tcp);
-    let (http, tcp) = proxy
-        .as_ref()
-        .map_or((http, tcp), |proxy| (proxy.http.clone(), proxy.tcp));
+    let server = loopback::LoopbackServer::start(&collector);
+    let address = server.address;
+    let proxy = tls_proxy::Proxy::optional(address);
+    let (http, tcp) = proxy.as_ref().map_or_else(
+        || (format!("http://{address}/v1/batches"), address),
+        |proxy| (proxy.http.clone(), proxy.tcp),
+    );
 
     // Real recorder instances exercise instrument capture and hostname discovery,
     // not only handcrafted protocol messages. Counter deltas reset each round;
@@ -278,17 +248,9 @@ fn recorder_http_tcp_both_ack_policies_and_retry_identity_reach_real_clickhouse(
         .unwrap();
     let diagnostics = collector.diagnostics();
     assert!(diagnostics.duplicate_requests >= 1);
-    stop.send_replace(true);
-    runtime.block_on(async {
-        let report = collector
-            .shutdown(Instant::now() + Duration::from_secs(15))
-            .await;
-        assert!(report.drained, "{report:?}");
-        assert_eq!(report.dropped_after_acceptance, 0);
-        for handle in handles {
-            handle.await.unwrap();
-        }
-    });
+    let report = server.shutdown(Duration::from_secs(15));
+    assert!(report.drained, "{report:?}");
+    assert_eq!(report.dropped_after_acceptance, 0);
 
     for (table, expected) in [("distributions", 4), ("counters", 26)] {
         assert_eq!(
@@ -400,13 +362,10 @@ fn collector_exports_self_metrics_directly_and_flushes_on_shutdown() {
 
     let database = setup_database();
     let db = &database.config;
-    let http_port = TcpListener::bind("127.0.0.1:0").unwrap();
-    let tcp_port = TcpListener::bind("127.0.0.1:0").unwrap();
-    let http = http_port.local_addr().unwrap();
-    let tcp = tcp_port.local_addr().unwrap();
+    let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = reservation.local_addr().unwrap();
     let mut config = toml::toml! {
-        http_listen = (http.to_string())
-        tcp_listen = (tcp.to_string())
+        listen = (address.to_string())
         [self_metrics]
         enabled = true
         interval_ms = 1000
@@ -423,9 +382,9 @@ fn collector_exports_self_metrics_directly_and_flushes_on_shutdown() {
     if let Ok(path) = std::env::var("METRICS_CLICKHOUSE_CA_FILE") {
         backend.insert("ca_file".into(), path.into());
     }
-    drop((http_port, tcp_port));
+    drop(reservation);
     let mut process = Process::launch(&toml::to_string(&config).unwrap(), db.password.as_deref());
-    until(|| TcpStream::connect(tcp).is_ok());
+    until(|| TcpStream::connect(address).is_ok());
 
     // Deliver the same identity on both transports. Only the first submission
     // should result in a writer group, even after periodic monitoring uploads.
@@ -456,8 +415,8 @@ fn collector_exports_self_metrics_directly_and_flushes_on_shutdown() {
         .unwrap()
         .len();
     for endpoint in [
-        Endpoint::Http(format!("http://{http}/v1/batches")),
-        Endpoint::Tcp(tcp),
+        Endpoint::Http(format!("http://{address}/v1/batches")),
+        Endpoint::Tcp(address),
     ] {
         remote(endpoint, policy)
             .write(batch.clone(), Instant::now() + Duration::from_secs(10))
@@ -475,7 +434,7 @@ fn collector_exports_self_metrics_directly_and_flushes_on_shutdown() {
     until(|| counter("requests") >= 2);
     let diagnostics: serde_json::Value = database
         .client
-        .get(format!("http://{http}/diagnostics"))
+        .get(format!("http://{address}/diagnostics"))
         .bearer_auth(TOKEN)
         .send()
         .unwrap()
@@ -488,7 +447,7 @@ fn collector_exports_self_metrics_directly_and_flushes_on_shutdown() {
 
     // A request rejected before reading the payload counts towards the
     // rejection rate, but contributes no bytes or decode latency.
-    let url = format!("http://{http}/v1/batches");
+    let url = format!("http://{address}/v1/batches");
     let rejected = database.client.post(&url).send().unwrap();
     assert_eq!(rejected.status(), 401);
 

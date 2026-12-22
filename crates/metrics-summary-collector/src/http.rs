@@ -7,83 +7,136 @@ use axum::{
     routing::{get, post},
     Router,
 };
+use hyper::rt::{Sleep, Timer};
 use hyper_util::{
     rt::{TokioIo, TokioTimer},
     service::TowerToHyperService,
 };
-use tokio::{net::TcpListener, task::JoinSet};
-impl Collector {
-    /// Serve MessagePack HTTP ingestion and operational endpoints on the supplied listener.
-    ///
-    /// Requires the `http` feature. Any bind address is accepted. The listener
-    /// serves plaintext HTTP; optionally deploy an HTTPS proxy for TLS.
-    /// Requests authenticate using the token supplied to [`Collector::new`],
-    /// when configured.
-    ///
-    /// Routes are `POST /v1/batches`, authenticated `GET /diagnostics`, and
-    /// unauthenticated `GET /healthz` and `GET /readyz`. Ingestion accepts
-    /// uncompressed `application/msgpack` and an `Authorization: Bearer ...`
-    /// header. Successful Enqueued acknowledgment uses HTTP 202; storage
-    /// confirmation uses HTTP 200. Readiness reports admission capacity, not
-    /// database health or durability.
-    ///
-    /// When `shutdown` resolves, stop accepting connections and allow active
-    /// requests up to the configured request timeout before aborting them.
-    /// Accepted storage work continues independently; call [`Collector::shutdown`]
-    /// afterward to drain it. Returns an I/O error for a listener failure;
-    /// individual connection errors do not stop the server.
-    #[cfg_attr(docsrs, doc(cfg(feature = "http")))]
-    pub async fn serve_http(
-        &self,
-        listener: TcpListener,
-        shutdown: impl std::future::Future<Output = ()>,
-    ) -> std::io::Result<()> {
-        let app = Router::new()
-            .route("/v1/batches", post(ingest))
-            .route("/healthz", get(health))
-            .route("/readyz", get(ready))
-            .route("/diagnostics", get(diagnostics))
-            .with_state(self.clone());
-        let mut tasks = JoinSet::new();
-        let (close_tx, close_rx) = watch::channel(false);
-        tokio::pin!(shutdown);
-        loop {
-            // Completed tasks keep their connection permit until reaped. Reap
-            // before accepting so churn cannot build a hidden completed queue.
-            while tasks.try_join_next().is_some() {}
-            tokio::select! {
-                _=&mut shutdown=>break,
-                Some(_)=tasks.join_next(),if !tasks.is_empty()=>{},
-                connection=listener.accept(),if tasks.len()<self.config().max_connections=>{
-                    let(socket,_)=connection?;
-                    let Ok(permit)=self.shared().connections.clone().try_acquire_owned() else {drop(socket);continue;};
-                    let service=TowerToHyperService::new(app.clone());let mut close_rx=close_rx.clone();let timeout=Duration::from_millis(self.config().request_timeout_ms);
-                    tasks.spawn(async move {
-                        let mut builder=hyper::server::conn::http1::Builder::new();
-                        builder.timer(TokioTimer::new()).header_read_timeout(timeout).max_headers(32).max_buf_size(16*1024);
-                        let connection=builder.serve_connection(TokioIo::new(socket),service);
-                        tokio::pin!(connection);
-                        tokio::select! {
-                            _=&mut connection=>{},
-                            _=close_rx.changed()=>{connection.as_mut().graceful_shutdown();let _=tokio::time::timeout(timeout,connection).await;}
-                        }
-                        permit
-                    });
-                }
-            }
+use std::{
+    io,
+    pin::Pin,
+    sync::atomic::AtomicBool,
+    task::{Context, Poll},
+};
+use tokio::{
+    io::{AsyncRead, ReadBuf},
+    net::TcpStream,
+};
+
+// Return the prefix and the next socket bytes in one read. Returning just the
+// four bytes forces Hyper to grow its read buffer before parsing a small request.
+struct HttpReader<'a, R> {
+    prefix: &'a [u8],
+    socket: R,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for HttpReader<'_, R> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.prefix.is_empty() {
+            return Pin::new(&mut this.socket).poll_read(cx, buf);
         }
-        close_tx.send_replace(true);
-        let wait = async { while tasks.join_next().await.is_some() {} };
-        let _ = tokio::time::timeout(
-            Duration::from_millis(self.config().request_timeout_ms),
-            wait,
-        )
-        .await;
-        tasks.abort_all();
-        while tasks.join_next().await.is_some() {}
-        Ok(())
+        if buf.remaining() <= this.prefix.len() {
+            let (part, rest) = this.prefix.split_at(buf.remaining());
+            buf.put_slice(part);
+            this.prefix = rest;
+            return Poll::Ready(Ok(()));
+        }
+        // A four-byte prefix alone cannot complete an HTTP request. If the
+        // next segment is pending, keep the prefix for the next poll.
+        let filled = buf.filled().len();
+        buf.put_slice(this.prefix);
+        let result = Pin::new(&mut this.socket).poll_read(cx, buf);
+        if matches!(result, Poll::Ready(Ok(()))) {
+            this.prefix = &[];
+        } else {
+            buf.set_filled(filled);
+        }
+        result
     }
 }
+
+// Hyper starts its first header timer after protocol detection. Cap only that
+// timer at the original deadline so keep-alive requests get the full interval.
+struct HeaderTimer {
+    deadline: Instant,
+    first: AtomicBool,
+}
+
+impl Timer for HeaderTimer {
+    fn now(&self) -> Instant {
+        TokioTimer::new().now()
+    }
+
+    fn sleep(&self, duration: Duration) -> Pin<Box<dyn Sleep>> {
+        self.sleep_until(self.now() + duration)
+    }
+
+    fn sleep_until(&self, deadline: Instant) -> Pin<Box<dyn Sleep>> {
+        let deadline = if self.first.swap(false, Ordering::Relaxed) {
+            deadline.min(self.deadline)
+        } else {
+            deadline
+        };
+        TokioTimer::new().sleep_until(deadline)
+    }
+
+    fn reset(&self, sleep: &mut Pin<Box<dyn Sleep>>, deadline: Instant) {
+        TokioTimer::new().reset(sleep, deadline);
+    }
+}
+
+pub(super) fn router(collector: Collector) -> Router {
+    Router::new()
+        .route("/v1/batches", post(ingest))
+        .route("/healthz", get(health))
+        .route("/readyz", get(ready))
+        .route("/diagnostics", get(diagnostics))
+        .with_state(collector)
+}
+
+pub(super) async fn serve(
+    app: Router,
+    mut socket: TcpStream,
+    prefix: [u8; 4],
+    mut close: watch::Receiver<bool>,
+    timeout: Duration,
+    deadline: tokio::time::Instant,
+) {
+    // Borrow both halves so the prefix can be replayed without a heap buffer.
+    let (socket, writer) = socket.split();
+    let stream = tokio::io::join(
+        HttpReader {
+            prefix: &prefix,
+            socket,
+        },
+        writer,
+    );
+    let mut builder = hyper::server::conn::http1::Builder::new();
+    builder
+        .timer(HeaderTimer {
+            deadline: deadline.into_std(),
+            first: AtomicBool::new(true),
+        })
+        .header_read_timeout(timeout)
+        .max_headers(32)
+        .max_buf_size(16 * 1024);
+    let service = TowerToHyperService::new(app);
+    let connection = builder.serve_connection(TokioIo::new(stream), service);
+    tokio::pin!(connection);
+    tokio::select! {
+        _ = &mut connection => {}
+        _ = close.changed() => {
+            connection.as_mut().graceful_shutdown();
+            let _ = connection.await;
+        }
+    }
+}
+
 fn authorized(collector: &Collector, request: &Request) -> bool {
     let token = request
         .headers()
@@ -213,4 +266,37 @@ async fn diagnostics(State(collector): State<Collector>, request: Request) -> Re
         Body::from(serde_json::to_vec(&collector.diagnostics()).expect("diagnostic serialization")),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::task::Waker;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn prefix_and_next_segment_reach_hyper_in_one_read() {
+        let (mut client, socket) = tokio::io::duplex(64);
+        let mut reader = HttpReader {
+            prefix: b"GET ",
+            socket,
+        };
+        let mut bytes = [0; 64];
+        let mut buf = ReadBuf::new(&mut bytes);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(Pin::new(&mut reader)
+            .poll_read(&mut cx, &mut buf)
+            .is_pending());
+        assert!(buf.filled().is_empty());
+
+        client
+            .write_all(b"/healthz HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        let n = reader.read(&mut bytes).await.unwrap();
+        assert_eq!(&bytes[..n], b"GET /healthz HTTP/1.1\r\n\r\n");
+        client.write_all(b"next").await.unwrap();
+        let n = reader.read(&mut bytes).await.unwrap();
+        assert_eq!(&bytes[..n], b"next");
+    }
 }

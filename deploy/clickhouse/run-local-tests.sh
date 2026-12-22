@@ -61,5 +61,5 @@ if [[ $# -gt 0 ]]; then
     "$@"
 else
     cargo test -p metrics-summary-sink-clickhouse --test real_clickhouse -- --ignored --nocapture
-    cargo test -p metrics-summary-collector --features tcp --test real_clickhouse -- --ignored --nocapture
+    cargo test -p metrics-summary-collector --test real_clickhouse -- --ignored --nocapture
 fi

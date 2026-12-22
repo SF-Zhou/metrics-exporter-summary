@@ -8,37 +8,33 @@
 //!
 //! # Features and deployment
 //!
+//! [`Collector::serve`] accepts framed TCP and HTTP/1 on one listener in every
+//! build. The first four bytes select the protocol once per connection.
+//!
 //! | Feature | Default | Capability |
 //! | --- | --- | --- |
-//! | `http` | Yes | `Collector::serve_http`, MessagePack `POST /v1/batches` |
-//! | `tcp` | No | `Collector::serve_tcp`, authenticated framed MessagePack |
 //! | `self-metrics` | Yes | `Collector::bind_self_metrics` and opt-in service telemetry |
 //! | `foldhash` | Yes | Faster batch validation and batch ID lookups for trusted senders |
 //!
-//! Enable `features = ["tcp"]` for both transports, or additionally set
-//! `default-features = false` for TCP only. Without either transport, the library
-//! still supports direct [`Collector::submit`] calls and custom [`GroupWriter`]s.
-//! The included binary requires at least one explicitly configured listener.
+//! Set the binary's `listen` address in TOML, for example `listen = "127.0.0.1:9091"`.
 //! Set `enabled = true` in `[self_metrics]` to export collector metrics to
 //! ClickHouse independently of the ingestion queue.
 //! For untrusted senders, disable `foldhash` and ensure no other dependency
 //! enables `metrics-summary-core/foldhash`. The local recorder always uses foldhash.
 //!
-//! Both listeners accept the configured bind address and serve plaintext.
-//! TLS is a deployment option: use an HTTPS proxy or authenticated TLS tunnel
-//! when encryption is needed. The library accepts an optional shared bearer
-//! token; the deployment binary requires one. Use separate collector instances for separate trust
-//! domains. See the [deployment guide](https://github.com/SF-Zhou/metrics-exporter-summary/tree/main/deploy/collector)
+//! The listener accepts plaintext connections. For encryption, use an HTTPS
+//! proxy or authenticated TLS tunnel. The library accepts an optional shared
+//! bearer token. The binary requires one. Use separate collector instances for
+//! separate trust domains. See the [deployment guide](https://github.com/SF-Zhou/metrics-exporter-summary/tree/main/deploy/collector)
 //! for TOML, service, container, and TLS proxy examples.
 //!
-//! # Embed an HTTP collector
+//! # Embed a collector
 //!
 //! Apply the [ClickHouse schema](https://github.com/SF-Zhou/metrics-exporter-summary/tree/main/deploy/clickhouse)
 //! before ingestion. Keep the collector and writer validation limits identical;
 //! each writer's group budgets must cover the collector's group budgets.
 //!
 //! ```no_run
-//! # #[cfg(feature = "http")]
 //! # #[tokio::main]
 //! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! use metrics_summary_collector::{Collector, CollectorConfig};
@@ -57,7 +53,7 @@
 //! let token = std::env::var("METRICS_COLLECTOR_TOKEN")?;
 //! let collector = Collector::new(config, Some(token), vec![Box::new(writer)])?;
 //! let listener = TcpListener::bind("0.0.0.0:9091").await?;
-//! collector.serve_http(listener, async {
+//! collector.serve(listener, async {
 //!     tokio::signal::ctrl_c().await.expect("install Ctrl-C handler");
 //! }).await?;
 //! let report = collector.shutdown(Instant::now() + Duration::from_secs(30)).await;
@@ -66,8 +62,6 @@
 //! }
 //! # Ok(())
 //! # }
-//! # #[cfg(not(feature = "http"))]
-//! # fn main() {}
 //! ```
 //!
 //! # Acknowledgment and failure semantics
@@ -115,11 +109,10 @@ use std::{
 };
 use tokio::sync::{watch, Semaphore};
 
-#[cfg(feature = "http")]
 mod http;
 #[cfg(feature = "self-metrics")]
 mod self_metrics;
-#[cfg(feature = "tcp")]
+mod server;
 mod tcp;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -159,7 +152,8 @@ pub struct CollectorConfig {
     /// This bounds batching waits, not queue delay while all writers are busy.
     pub group_max_delay_ms: u64,
     /// Listener request/confirmation timeout in milliseconds. Default: 30,000.
-    /// TCP handshake and ACK transmission also use this timeout.
+    /// Protocol detection shares a deadline with the TCP handshake or the first
+    /// HTTP header. Subsequent headers and TCP ACKs each get a fresh timeout.
     pub request_timeout_ms: u64,
     /// Maximum duration of each database write attempt, in milliseconds. Default: 10,000.
     pub db_write_timeout_ms: u64,
@@ -475,9 +469,7 @@ struct Shared {
     #[cfg(feature = "self-metrics")]
     metrics: once_cell::sync::OnceCell<Box<self_metrics::Metrics>>,
     waiters: Arc<Semaphore>,
-    #[cfg(any(feature = "http", feature = "tcp"))]
     requests: Arc<Semaphore>,
-    #[cfg(any(feature = "http", feature = "tcp"))]
     connections: Arc<Semaphore>,
     token: Option<String>,
 }
@@ -623,9 +615,7 @@ impl Collector {
             #[cfg(feature = "self-metrics")]
             metrics: once_cell::sync::OnceCell::new(),
             waiters: Arc::new(Semaphore::new(config.max_requests)),
-            #[cfg(any(feature = "http", feature = "tcp"))]
             requests: Arc::new(Semaphore::new(config.max_requests)),
-            #[cfg(any(feature = "http", feature = "tcp"))]
             connections: Arc::new(Semaphore::new(config.max_connections)),
             token: bearer_token,
             config,
@@ -697,7 +687,6 @@ impl Collector {
             closing: state.closing,
         }
     }
-    #[cfg(any(feature = "http", feature = "tcp"))]
     fn authenticate(&self, token: Option<&str>) -> bool {
         use subtle::ConstantTimeEq;
         match (&self.shared().token, token) {
@@ -711,7 +700,6 @@ impl Collector {
 
     // Both transports measure complete payloads, including malformed MessagePack.
     // Release the receive buffer before waiting for a confirmed ACK.
-    #[cfg(any(feature = "http", feature = "tcp"))]
     async fn receive(
         &self,
         body: impl AsRef<[u8]>,

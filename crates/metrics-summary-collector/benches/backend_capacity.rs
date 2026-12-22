@@ -1,6 +1,8 @@
 //! Real-storage capacity runs. This opt-in benchmark creates and removes one
 //! uniquely named database; set METRICS_CLICKHOUSE_URL to a disposable server.
 
+#[path = "../tests/support/loopback.rs"]
+mod loopback;
 #[path = "support/capacity_workload.rs"]
 mod workload;
 
@@ -14,7 +16,6 @@ use metrics_summary_sink_clickhouse::{
 use metrics_summary_sink_remote::{AckPolicy, Endpoint, RemoteConfig, RemoteSink};
 use serde_json::{json, Value};
 use std::{
-    net::SocketAddr,
     sync::{Arc, Barrier, Mutex},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -113,12 +114,8 @@ impl GroupWriter for ObservedGroupWriter {
 }
 
 struct Service {
-    runtime: tokio::runtime::Runtime,
+    server: loopback::LoopbackServer,
     collector: Collector,
-    http: String,
-    tcp: SocketAddr,
-    stop: tokio::sync::watch::Sender<bool>,
-    handles: Vec<tokio::task::JoinHandle<()>>,
     groups: Arc<Mutex<Vec<Value>>>,
 }
 impl Service {
@@ -134,46 +131,9 @@ impl Service {
             vec![Box::new(writer)],
         )
         .unwrap();
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
-        let (http, tcp, stop, handles) = runtime.block_on(async {
-            let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let http = format!("http://{}/v1/batches", http_listener.local_addr().unwrap());
-            let tcp = tcp_listener.local_addr().unwrap();
-            let (stop, rx) = tokio::sync::watch::channel(false);
-            let http_collector = collector.clone();
-            let tcp_collector = collector.clone();
-            let mut http_rx = rx.clone();
-            let mut tcp_rx = rx;
-            let http_handle = tokio::spawn(async move {
-                http_collector
-                    .serve_http(http_listener, async move {
-                        let _ = http_rx.changed().await;
-                    })
-                    .await
-                    .unwrap();
-            });
-            let tcp_handle = tokio::spawn(async move {
-                tcp_collector
-                    .serve_tcp(tcp_listener, async move {
-                        let _ = tcp_rx.changed().await;
-                    })
-                    .await
-                    .unwrap();
-            });
-            (http, tcp, stop, vec![http_handle, tcp_handle])
-        });
         Self {
-            runtime,
+            server: loopback::LoopbackServer::start(&collector),
             collector,
-            http,
-            tcp,
-            stop,
-            handles,
             groups,
         }
     }
@@ -181,17 +141,7 @@ impl Service {
     fn finish(self) -> Value {
         let before = self.collector.diagnostics();
         let started = Instant::now();
-        self.stop.send_replace(true);
-        let report = self.runtime.block_on(async {
-            let report = self
-                .collector
-                .shutdown(Instant::now() + Duration::from_secs(60))
-                .await;
-            for handle in self.handles {
-                handle.await.unwrap();
-            }
-            report
-        });
+        let report = self.server.shutdown(Duration::from_secs(60));
         assert!(
             report.drained && report.dropped_after_acceptance == 0,
             "{report:?}"
@@ -340,10 +290,11 @@ fn main() {
             database.config.database
         ));
         let service = Service::start(&database);
+        let address = service.server.address;
         let endpoint = if transport == "http" {
-            Endpoint::Http(service.http.clone())
+            Endpoint::Http(format!("http://{address}/v1/batches"))
         } else {
-            Endpoint::Tcp(service.tcp)
+            Endpoint::Tcp(address)
         };
         let mut run = workload::run(remote(endpoint.clone(), policy), &application);
         let after_source_shutdown = service.collector.diagnostics();

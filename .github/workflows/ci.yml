@@ -25,17 +25,16 @@ jobs:
         run: cargo +"$RUST_TOOLCHAIN" test --workspace --all-features --locked
       - name: Standard hashing for incoming batches with local self-metrics
         run: |
-          cargo +"$RUST_TOOLCHAIN" tree -p metrics-summary-collector --no-default-features --features http,self-metrics \
+          cargo +"$RUST_TOOLCHAIN" tree -p metrics-summary-collector --no-default-features --features self-metrics \
             --locked -e normal -i metrics-summary-core --depth 0 --format '{f}' | grep -Fx recorder
           cargo +"$RUST_TOOLCHAIN" test -p metrics-summary-core -p metrics-summary-protocol --no-default-features --locked
-          cargo +"$RUST_TOOLCHAIN" test -p metrics-summary-collector --no-default-features --features http,self-metrics --locked
+          cargo +"$RUST_TOOLCHAIN" test -p metrics-summary-collector --no-default-features --features self-metrics --locked
       - name: Lints and examples
         run: cargo +"$RUST_TOOLCHAIN" clippy --workspace --all-targets --all-features --locked -- -D warnings
-      - name: Optional transport feature combinations
+      - name: Test both transports with and without default features
         run: |
           for package in metrics-summary-sink-remote metrics-summary-collector; do
             cargo +"$RUST_TOOLCHAIN" test -p "$package" --locked
-            cargo +"$RUST_TOOLCHAIN" test -p "$package" --no-default-features --features tcp --locked
             cargo +"$RUST_TOOLCHAIN" test -p "$package" --no-default-features --locked
           done
       - name: Documentation
@@ -84,5 +83,5 @@ jobs:
         run: cargo +stable generate-lockfile
       - name: Direct and regrouped insert semantics
         run: cargo +stable test -p metrics-summary-sink-clickhouse --test real_clickhouse --locked -- --ignored
-      - name: Recorder through HTTP/TCP and both ACK boundaries
-        run: cargo +stable test -p metrics-summary-collector --all-features --test real_clickhouse --locked -- --ignored
+      - name: HTTP and TCP on the default collector with both ACK boundaries
+        run: cargo +stable test -p metrics-summary-collector --test real_clickhouse --locked -- --ignored

@@ -3,13 +3,16 @@ use std::{
     process::{Command, Output},
 };
 use uuid::Uuid;
+#[cfg(unix)]
+#[path = "support/collector_process.rs"]
+mod collector_process;
 
 struct ConfigFile(PathBuf);
 impl ConfigFile {
-    fn new(listeners: &str) -> Self {
+    fn new(config: &str) -> Self {
         let path =
             std::env::temp_dir().join(format!("metrics-collector-config-{}.toml", Uuid::new_v4()));
-        std::fs::write(&path, listeners).unwrap();
+        std::fs::write(&path, config).unwrap();
         Self(path)
     }
 
@@ -29,8 +32,8 @@ impl Drop for ConfigFile {
     }
 }
 
-fn check_config(listeners: &str, expected_error: Option<&str>) {
-    let file = ConfigFile::new(listeners);
+fn check_config(config: &str, expected_error: Option<&str>) {
+    let file = ConfigFile::new(config);
     let Output {
         status,
         stdout,
@@ -40,13 +43,13 @@ fn check_config(listeners: &str, expected_error: Option<&str>) {
     if let Some(expected) = expected_error {
         assert!(
             !status.success(),
-            "unsupported configuration was accepted: {listeners}"
+            "unsupported configuration was accepted: {config}"
         );
         assert!(stderr.contains(expected), "unexpected error: {stderr}");
     } else {
         assert!(
             status.success(),
-            "configuration rejected ({listeners}): {stderr}"
+            "configuration rejected ({config}): {stderr}"
         );
         assert!(String::from_utf8(stdout)
             .unwrap()
@@ -55,7 +58,7 @@ fn check_config(listeners: &str, expected_error: Option<&str>) {
 }
 
 #[test]
-fn http_listener_addresses_require_only_http_feature() {
+fn listener_accepts_ipv4_and_ipv6_in_every_build() {
     for address in [
         "127.0.0.1:9091",
         "0.0.0.0:9091",
@@ -63,48 +66,24 @@ fn http_listener_addresses_require_only_http_feature() {
         "[::]:9091",
         "[fd00::1]:9091",
     ] {
-        check_config(
-            &format!("http_listen = \"{address}\""),
-            (!cfg!(feature = "http")).then_some("rebuild with feature http for HTTP listener"),
-        );
+        check_config(&format!("listen = \"{address}\""), None);
     }
 }
 
 #[test]
-fn tcp_listener_addresses_require_only_tcp_feature() {
-    for address in [
-        "127.0.0.1:9092",
-        "0.0.0.0:9092",
-        "10.20.30.40:9092",
-        "[::]:9092",
-        "[fd00::1]:9092",
-    ] {
+fn legacy_listener_keys_are_rejected() {
+    for field in ["http_listen", "tcp_listen"] {
         check_config(
-            &format!("tcp_listen = \"{address}\""),
-            (!cfg!(feature = "tcp")).then_some("rebuild with feature tcp for TCP listener"),
+            &format!("listen = \"127.0.0.1:9091\"\n{field} = \"127.0.0.1:9092\""),
+            Some(&format!("unknown field `{field}`")),
         );
     }
 }
 
-#[test]
-fn both_listeners_require_both_features() {
-    let error = if !cfg!(feature = "http") {
-        Some("rebuild with feature http for HTTP listener")
-    } else if !cfg!(feature = "tcp") {
-        Some("rebuild with feature tcp for TCP listener")
-    } else {
-        None
-    };
-    check_config(
-        "http_listen = \"127.0.0.1:9091\"\ntcp_listen = \"127.0.0.1:9092\"",
-        error,
-    );
-}
-
-#[cfg(all(feature = "self-metrics", feature = "http"))]
+#[cfg(feature = "self-metrics")]
 #[test]
 fn self_metrics_interval_is_validated_without_connecting() {
-    let config = "http_listen = \"127.0.0.1:9091\"\n[self_metrics]\nenabled = true";
+    let config = "listen = \"127.0.0.1:9091\"\n[self_metrics]\nenabled = true";
     check_config(config, None);
     check_config(
         &format!("{config}\ninstance = \"\""),
@@ -125,51 +104,36 @@ fn self_metrics_interval_is_validated_without_connecting() {
 #[test]
 fn enabling_self_metrics_requires_the_feature() {
     check_config(
-        "tcp_listen = \"127.0.0.1:9092\"\n[self_metrics]\nenabled = true",
+        "listen = \"127.0.0.1:9092\"\n[self_metrics]\nenabled = true",
         Some("rebuild with feature self-metrics"),
     );
 }
 
 #[test]
-fn missing_listeners_are_rejected() {
-    check_config("", Some("at least one listener must be configured"));
+fn missing_listener_is_rejected() {
+    check_config("", Some("missing field `listen`"));
 }
 
-#[cfg(all(feature = "tcp", unix))]
+#[cfg(unix)]
 #[test]
-fn tcp_only_service_starts_authenticates_and_shuts_down() {
+fn configured_port_serves_native_tcp_and_http() {
+    use collector_process::{Process, TOKEN};
     use std::{
         io::{Read, Write},
         net::{TcpListener, TcpStream},
-        process::{Child, Stdio},
         thread,
         time::{Duration, Instant},
     };
 
-    struct Process(Child);
-    impl Drop for Process {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-    let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = reservation.local_addr().unwrap();
-    let file = ConfigFile::new(&format!("tcp_listen = \"{address}\""));
-    drop(reservation);
-    let token = "config-test-token";
-    let mut process = Process(
-        file.command()
-            .env("METRICS_COLLECTOR_TOKEN", token)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
+    let address = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let mut process = Process::launch(&format!("listen = \"{address}\""), None);
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut handshake = metrics_summary_protocol::TCP_MAGIC.to_vec();
-    handshake.extend_from_slice(&(token.len() as u16).to_be_bytes());
-    handshake.extend_from_slice(token.as_bytes());
+    handshake.extend_from_slice(&(TOKEN.len() as u16).to_be_bytes());
+    handshake.extend_from_slice(TOKEN.as_bytes());
     let socket = loop {
         let connected = (|| -> std::io::Result<TcpStream> {
             let mut socket = TcpStream::connect_timeout(&address, Duration::from_millis(100))?;
@@ -188,18 +152,26 @@ fn tcp_only_service_starts_authenticates_and_shuts_down() {
                 "TCP listener did not become ready: {error}"
             ),
         }
-        assert!(process.0.try_wait().unwrap().is_none(), "service exited");
+        assert!(
+            process.child.try_wait().unwrap().is_none(),
+            "service exited"
+        );
         thread::sleep(Duration::from_millis(10));
     };
-    drop(socket);
-    assert!(Command::new("kill")
-        .args(["-TERM", &process.0.id().to_string()])
-        .status()
+    // Keep the authenticated connection open while probing the same port.
+    let response = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .build()
         .unwrap()
-        .success());
+        .get(format!("http://{address}/healthz"))
+        .send();
+    assert_eq!(response.unwrap().status(), 200);
+    drop(socket);
+    process.terminate();
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        if let Some(status) = process.0.try_wait().unwrap() {
+        if let Some(status) = process.child.try_wait().unwrap() {
             assert!(status.success(), "service shutdown failed: {status}");
             break;
         }

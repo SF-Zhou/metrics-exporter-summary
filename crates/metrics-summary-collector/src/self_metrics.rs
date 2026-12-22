@@ -5,21 +5,21 @@ use metrics_exporter_summary::{
 };
 use std::time::{Duration, Instant};
 
-// Keep each instrument's name, kind and feature gate in one place. Bind the
+// Keep each instrument's name and kind in one place. Bind the
 // entire schema once so a failed registration never leaves a partial reporter.
 macro_rules! collector_metrics {
-    ($($(#[$attr:meta])* $name:ident: $kind:ident),* $(,)?) => {
+    ($($name:ident: $kind:ident),* $(,)?) => {
         pub(super) struct Metrics {
-            $($(#[$attr])* $name: metrics::$kind,)*
+            $($name: metrics::$kind,)*
         }
 
         impl Metrics {
             fn new(recorder: &SummaryRecorder) -> Result<Self, RegistrationError> {
                 let mut handles = recorder.bind_group([
-                    $($(#[$attr])* (concat!("collector.", stringify!($name)), MetricKind::$kind),)*
+                    $((concat!("collector.", stringify!($name)), MetricKind::$kind),)*
                 ])?.into_iter();
                 Ok(Self {
-                    $($(#[$attr])* $name: match handles.next() {
+                    $($name: match handles.next() {
                         Some(MetricHandle::$kind(handle)) => handle,
                         _ => unreachable!("bound handles follow registration order and kind"),
                     },)*
@@ -31,9 +31,7 @@ macro_rules! collector_metrics {
 
 collector_metrics! {
     requests: Counter,
-    #[cfg(any(feature = "http", feature = "tcp"))]
     received_bytes: Counter,
-    #[cfg(any(feature = "http", feature = "tcp"))]
     request_duration_ns: Histogram,
     write_duration_ns: Histogram,
     group_batches: Histogram,
@@ -69,7 +67,6 @@ impl Drop for Timer<'_> {
 }
 
 impl Metrics {
-    #[cfg(any(feature = "http", feature = "tcp"))]
     pub(super) fn request(&self, bytes: usize) -> Timer<'_> {
         self.received_bytes.increment(bytes as u64);
         Timer(&self.request_duration_ns, Instant::now())
@@ -190,11 +187,7 @@ mod tests {
                 .unwrap();
             (recorder, control, reader)
         };
-        let count = if cfg!(any(feature = "http", feature = "tcp")) {
-            26
-        } else {
-            24
-        };
+        let count = 26;
         let (small, control, _) = monitoring(count - 1);
         let err = collector.bind_self_metrics(&small).unwrap_err();
         assert!(err.0.contains("capacity"));

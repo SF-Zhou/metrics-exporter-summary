@@ -10,13 +10,15 @@ uses `POST /v1/batches` with `Content-Type: application/msgpack`; TCP uses the
 `MXS1` handshake and big-endian length-prefixed MessagePack frames. Encoded byte
 limits and model validation apply before admission.
 
-HTTP and TCP listeners can bind any configured address, including all interfaces,
-a private IP or loopback. Applications may connect directly. The provided service
-binary requires bearer authentication on both transports; library users can
-configure a token or use `None` to disable authentication. TLS is optional through
-an HTTPS proxy or TCP TLS tunnel, and the collector has no built-in server TLS.
-Plain connections carry the token and metrics without encryption; HTTPS clients
-validate certificates and hostnames.
+Set `listen = "127.0.0.1:9091"` in the service configuration or pass a
+`TcpListener` to `Collector::serve`. HTTP/1 and framed TCP share that address
+in every build. The collector selects the protocol once per connection.
+
+The binary requires bearer authentication for ingestion on both transports.
+Library users can configure a token or use `None` to disable authentication.
+Plain connections carry the token and metrics without encryption. For TLS,
+use an HTTPS proxy or TCP TLS tunnel. HTTPS clients verify the server
+certificate and hostname.
 
 Label keys require no allowlist. The collector preserves custom labels, subject
 to count, length and text validation. Missing `host` and `instance` inherit the
@@ -31,8 +33,8 @@ until their worker reports completion, including across retries.
 
 The default `foldhash` feature assumes trusted senders. It speeds up duplicate
 checks within batches and batch ID lookups for deduplication and pending work.
-For untrusted senders, build with `--no-default-features --features http,self-metrics`
-to keep HTTP and local self-monitoring while using the standard library hasher
+For untrusted senders, build with `--no-default-features --features self-metrics`
+to keep local self-monitoring while using the standard library hasher
 for incoming batches. The content fingerprint stays the same in both builds.
 
 The collector prepares ClickHouse JSONEachRow before acknowledging ownership.

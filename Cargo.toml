@@ -37,7 +37,6 @@ tokio = { version = "1.55", features = ["rt-multi-thread", "net", "sync", "time"
 axum = "0.8"
 hyper = { version = "1.13", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "service"] }
-tower = "0.5"
 bytes = "1.12"
 url = "2.5"
 tracing = "0.1"
