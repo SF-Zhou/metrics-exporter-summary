@@ -25,6 +25,18 @@ ClickHouse stores each supplied label in its matching string column, which must
 already exist in the destination table. Conflicts with storage fields are rejected
 before the collector accepts ownership.
 
+Each request streams canonical MessagePack into the deduplication fingerprint.
+Terminal entries expire in completion order. Pending entries stay protected
+until their worker reports completion, including across retries.
+
+The collector prepares ClickHouse JSONEachRow before acknowledging ownership.
+Its optional cache is capped at the batch's estimated model size and charged
+by capacity to `max_pending_bytes` through completion. A large expansion or
+insufficient remaining cache space falls back to counting bytes and encoding
+on the writer. The model and encoded group limits apply in both cases.
+Custom `GroupWriter` implementations receive a slice of `PreparedBatch` values
+and can read each original model with `PreparedBatch::batch`.
+
 See the crate API documentation for configuration and examples. The repository
 README, DESIGN.md and deploy directory describe delivery guarantees, resource
 limits, ClickHouse schema, optional TLS termination and operations.

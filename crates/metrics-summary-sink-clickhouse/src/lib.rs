@@ -111,8 +111,8 @@
 #![warn(missing_docs)]
 
 use metrics_summary_core::{
-    effective_labels, Batch, CommitOutcome, CompletionBoundary, ErrorKind, MetricValue, Row, Sink,
-    ValidationLimits, WriteError,
+    Batch, CommitOutcome, CompletionBoundary, ErrorKind, MetricValue, Row, Sink, ValidationLimits,
+    WriteError,
 };
 use reqwest::blocking::Client;
 use serde::{ser::SerializeMap, Deserialize, Serialize, Serializer};
@@ -427,6 +427,30 @@ impl ClickHouseBatchWriter {
         batches: &[Arc<Batch>],
         deadline: Instant,
     ) -> Result<(), WriteError> {
+        self.write_batches(batches.iter().map(|batch| (batch.as_ref(), None)), deadline)
+    }
+
+    /// Writes a group preflighted by [`PreparedBatch::new`]. Reuses cached
+    /// JSONEachRow payloads when present. All group and schema checks from
+    /// [`Self::write_group`] still apply, including any stricter model limits.
+    pub fn write_prepared(
+        &mut self,
+        batches: &[PreparedBatch],
+        deadline: Instant,
+    ) -> Result<(), WriteError> {
+        self.write_batches(
+            batches
+                .iter()
+                .map(|item| (item.batch.as_ref(), item.bodies.as_ref())),
+            deadline,
+        )
+    }
+
+    fn write_batches<'a>(
+        &mut self,
+        batches: impl ExactSizeIterator<Item = (&'a Batch, Option<&'a [Vec<u8>; 2]>)> + Clone,
+        deadline: Instant,
+    ) -> Result<(), WriteError> {
         check_deadline(deadline, CommitOutcome::NotCommitted)?;
         if batches.len() > self.config.max_group_batches {
             return Err(invalid("too many batches in ClickHouse group"));
@@ -434,10 +458,10 @@ impl ClickHouseBatchWriter {
         let mut bytes = 0usize;
         let mut rows = 0usize;
         let mut identities = BTreeMap::new();
-        for batch in batches {
+        for (batch, _) in batches.clone() {
             check_deadline(deadline, CommitOutcome::NotCommitted)?;
-            if let Some(previous) = identities.insert(batch.id, batch.as_ref()) {
-                if previous != batch.as_ref() {
+            if let Some(previous) = identities.insert(batch.id, batch) {
+                if previous != batch {
                     return Err(invalid(
                         "conflicting content for the same ClickHouse source BatchId",
                     ));
@@ -457,33 +481,25 @@ impl ClickHouseBatchWriter {
             }
             timestamp(batch.timestamp)?;
         }
-        let mut bodies: [Vec<u8>; 2] = std::array::from_fn(|_| Vec::new());
+        let mut output = JsonOutput::new(self.config.max_encoded_bytes, usize::MAX);
         let mut required_labels: [BTreeSet<&str>; 2] = std::array::from_fn(|_| BTreeSet::new());
-        let mut remaining = self.config.max_encoded_bytes;
-        for batch in batches {
-            let timestamp = timestamp(batch.timestamp)?;
+        for (batch, cached) in batches {
             for row in &batch.rows {
                 check_deadline(deadline, CommitOutcome::NotCommitted)?;
-                let index = match row.value {
-                    MetricValue::CounterDelta { .. } | MetricValue::GaugeSnapshot { .. } => 0,
-                    MetricValue::HistogramSummary { .. } => 1,
-                };
+                let index = table_index(row);
                 required_labels[index].extend(["host", "instance"]);
                 required_labels[index].extend(row.labels.keys().map(String::as_str));
-                let mut output = BoundedOutput {
-                    bytes: &mut bodies[index],
-                    remaining: &mut remaining,
-                };
-                serde_json::to_writer(
-                    &mut output,
-                    &EncodedRow::new(batch, row, timestamp, &self.config.validation_limits)?,
-                )
-                .map_err(|_| {
-                    invalid("ClickHouse encoded group exceeds limit or is not serializable")
-                })?;
-                output
-                    .write_all(b"\n")
-                    .map_err(|_| invalid("ClickHouse encoded group exceeds limit"))?;
+            }
+            if let Some(bodies) = cached {
+                for (index, body) in bodies.iter().enumerate() {
+                    check_deadline(deadline, CommitOutcome::NotCommitted)?;
+                    output.index = index;
+                    output
+                        .write_all(body)
+                        .map_err(|_| invalid("ClickHouse encoded group exceeds limit"))?;
+                }
+            } else {
+                output.encode(batch, Some(deadline))?;
             }
         }
         if rows == 0 {
@@ -495,7 +511,7 @@ impl ClickHouseBatchWriter {
             &self.config.tables.distributions,
         ];
         let mut any_committed = false;
-        for (name, body) in names.into_iter().zip(bodies) {
+        for (name, body) in names.into_iter().zip(output.bodies.unwrap()) {
             if body.is_empty() {
                 continue;
             }
@@ -811,6 +827,65 @@ fn invalid(message: &'static str) -> WriteError {
     WriteError::new(ErrorKind::Permanent, CommitOutcome::NotCommitted, message)
 }
 
+/// A locally validated immutable batch with the exact size of both JSONEachRow
+/// payloads. Collectors can bound group sizes before acknowledging admission,
+/// then reuse the bytes on every [`ClickHouseBatchWriter::write_prepared`] attempt.
+pub struct PreparedBatch {
+    batch: Arc<Batch>,
+    bodies: Option<[Vec<u8>; 2]>,
+    encoded_bytes: usize,
+}
+
+impl PreparedBatch {
+    /// Validate the batch and encode up to `max_encoded_bytes` before `deadline`.
+    /// The optional cache is capped at the model's retained size. If escaping or
+    /// label expansion exceeds that budget, count the rest without retaining it.
+    /// This preflight performs no I/O. The writer checks the deployed schema.
+    pub fn new(
+        batch: Arc<Batch>,
+        limits: &ValidationLimits,
+        max_encoded_bytes: usize,
+        deadline: Instant,
+    ) -> Result<Self, WriteError> {
+        check_deadline(deadline, CommitOutcome::NotCommitted)?;
+        batch
+            .validate(limits)
+            .map_err(|_| invalid("batch validation failed before ClickHouse insertion"))?;
+        let mut output = JsonOutput::new(max_encoded_bytes, batch.estimated_bytes());
+        output.encode(&batch, Some(deadline))?;
+        Ok(Self {
+            batch,
+            bodies: output.bodies,
+            encoded_bytes: output.written,
+        })
+    }
+
+    /// Original model. The cache can only be used with this immutable batch.
+    pub fn batch(&self) -> &Arc<Batch> {
+        &self.batch
+    }
+
+    /// Exact JSONEachRow bytes including newlines, independent of caching.
+    pub fn encoded_bytes(&self) -> usize {
+        self.encoded_bytes
+    }
+
+    /// Estimated model bytes plus all retained payload capacity.
+    pub fn retained_bytes(&self) -> usize {
+        self.batch.estimated_bytes().saturating_add(
+            self.bodies
+                .as_ref()
+                .map_or(0, |b| b[0].capacity() + b[1].capacity()),
+        )
+    }
+
+    /// Release optional payloads under memory pressure. Writing this batch
+    /// will regenerate them from the original model.
+    pub fn discard_cache(&mut self) {
+        self.bodies = None;
+    }
+}
+
 /// Exact size of the JSONEachRow data for one batch, without allocating its
 /// encoded body. Collectors can charge this additional bound before acknowledging
 /// ownership, and sum it when assembling groups. Call [`Batch::validate`] first.
@@ -844,53 +919,17 @@ fn count_encoded_batch_bytes(
     max_bytes: usize,
     deadline: Option<Instant>,
 ) -> Result<usize, WriteError> {
-    let check_time = || {
-        deadline.map_or(Ok(()), |d| {
-            check_deadline(d, CommitOutcome::NotCommitted).map(|_| ())
-        })
-    };
-    check_time()?;
-    limits
-        .validate()
-        .map_err(|_| invalid("invalid label configuration"))?;
-    timestamp(batch.timestamp)?;
-    struct Counter {
-        bytes: usize,
-        limit: usize,
+    if let Some(deadline) = deadline {
+        check_deadline(deadline, CommitOutcome::NotCommitted)?;
     }
-    impl Write for Counter {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.bytes = self
-                .bytes
-                .checked_add(bytes.len())
-                .filter(|n| *n <= self.limit)
-                .ok_or_else(|| io::Error::other("encoding budget exhausted"))?;
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    if batch.rows.is_empty() {
-        return Ok(0);
-    }
-    let timestamp = timestamp(batch.timestamp)?;
-    let mut counter = Counter {
-        bytes: 0,
-        limit: max_bytes,
-    };
-    for row in &batch.rows {
-        check_time()?;
-        let encoded = EncodedRow::new(batch, row, timestamp, limits)?;
-        serde_json::to_writer(&mut counter, &encoded)
-            .map_err(|_| invalid("ClickHouse encoded batch exceeds limit"))?;
-        counter
-            .write_all(b"\n")
-            .map_err(|_| invalid("ClickHouse encoded batch exceeds limit"))?;
-    }
-    check_time()?;
-    Ok(counter.bytes)
+    batch
+        .validate(limits)
+        .map_err(|_| invalid("batch validation failed before ClickHouse insertion"))?;
+    let mut output = JsonOutput::new(max_bytes, 0);
+    output.encode(batch, deadline)?;
+    Ok(output.written)
 }
+
 fn check_deadline(deadline: Instant, outcome: CommitOutcome) -> Result<Duration, WriteError> {
     deadline
         .checked_duration_since(Instant::now())
@@ -904,17 +943,77 @@ fn check_deadline(deadline: Instant, outcome: CommitOutcome) -> Result<Duration,
         })
 }
 
-struct BoundedOutput<'a> {
-    bytes: &'a mut Vec<u8>,
-    remaining: &'a mut usize,
+fn table_index(row: &Row) -> usize {
+    usize::from(matches!(row.value, MetricValue::HistogramSummary { .. }))
 }
-impl Write for BoundedOutput<'_> {
+
+// One encoder for count-only, cache-if-small and full group output. Payload
+// limits apply even when no bytes are retained. The cache limit additionally
+// covers unused allocation capacity across both tables.
+struct JsonOutput {
+    bodies: Option<[Vec<u8>; 2]>,
+    index: usize,
+    written: usize,
+    limit: usize,
+    cache_limit: usize,
+}
+
+impl JsonOutput {
+    fn new(limit: usize, cache_limit: usize) -> Self {
+        Self {
+            bodies: (cache_limit > 0).then(Default::default),
+            index: 0,
+            written: 0,
+            limit,
+            cache_limit,
+        }
+    }
+
+    fn encode(&mut self, batch: &Batch, deadline: Option<Instant>) -> Result<(), WriteError> {
+        let timestamp = timestamp(batch.timestamp)?;
+        for row in &batch.rows {
+            if let Some(deadline) = deadline {
+                check_deadline(deadline, CommitOutcome::NotCommitted)?;
+            }
+            self.index = table_index(row);
+            let encoded = EncodedRow::new(batch, row, timestamp)?;
+            serde_json::to_writer(&mut *self, &encoded).map_err(|_| {
+                invalid("ClickHouse encoded group exceeds limit or is not serializable")
+            })?;
+            self.write_all(b"\n")
+                .map_err(|_| invalid("ClickHouse encoded group exceeds limit"))?;
+        }
+        if let Some(deadline) = deadline {
+            check_deadline(deadline, CommitOutcome::NotCommitted)?;
+        }
+        Ok(())
+    }
+}
+
+impl Write for JsonOutput {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if buf.len() > *self.remaining {
+        if buf.len() > self.limit - self.written {
             return Err(io::Error::other("encoding budget exhausted"));
         }
-        self.bytes.extend_from_slice(buf);
-        *self.remaining -= buf.len();
+        self.written += buf.len();
+        if let Some(bodies) = self.bodies.as_mut() {
+            let available = self.cache_limit - bodies[1 - self.index].capacity();
+            let body = &mut bodies[self.index];
+            let next = body.len() + buf.len();
+            if next > available {
+                self.bodies = None;
+                return Ok(buf.len());
+            }
+            if next > body.capacity() {
+                let target = (2 * body.capacity())
+                    .max(128)
+                    .max(next)
+                    .min(available)
+                    .min(self.limit);
+                body.reserve_exact(target - body.len());
+            }
+            body.extend_from_slice(buf);
+        }
         Ok(buf.len())
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -940,22 +1039,16 @@ fn scalar_value(value: &MetricValue) -> Result<Option<i64>, WriteError> {
 struct EncodedRow<'a> {
     row: &'a Row,
     timestamp: u32,
-    labels: metrics_summary_core::Labels,
+    host: Option<&'a str>,
+    instance: Option<&'a str>,
     scalar: Option<i64>,
 }
 
 impl<'a> EncodedRow<'a> {
-    fn new(
-        batch: &Batch,
-        row: &'a Row,
-        timestamp: u32,
-        limits: &ValidationLimits,
-    ) -> Result<Self, WriteError> {
-        let labels = effective_labels(&batch.source, &row.labels, limits)
-            .map_err(|_| invalid("invalid ClickHouse row labels"))?;
+    fn new(batch: &'a Batch, row: &'a Row, timestamp: u32) -> Result<Self, WriteError> {
         let scalar = scalar_value(&row.value)?;
         let value_columns = VALUE_COLUMNS[usize::from(scalar.is_none())];
-        if labels.keys().any(|label| {
+        if row.labels.keys().any(|label| {
             matches!(label.as_str(), "TIMESTAMP" | "metricName")
                 || value_columns.iter().any(|(name, _)| label == name)
         }) {
@@ -973,7 +1066,8 @@ impl<'a> EncodedRow<'a> {
         Ok(Self {
             row,
             timestamp,
-            labels,
+            host: (!row.labels.contains_key("host")).then_some(&batch.source.hostname),
+            instance: (!row.labels.contains_key("instance")).then_some(&batch.source.instance),
             scalar,
         })
     }
@@ -982,11 +1076,19 @@ impl<'a> EncodedRow<'a> {
 impl Serialize for EncodedRow<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let value_fields = if self.scalar.is_some() { 1 } else { 8 };
-        let mut map = serializer.serialize_map(Some(2 + self.labels.len() + value_fields))?;
+        let defaults = usize::from(self.host.is_some()) + usize::from(self.instance.is_some());
+        let mut map =
+            serializer.serialize_map(Some(2 + self.row.labels.len() + defaults + value_fields))?;
         map.serialize_entry("TIMESTAMP", &self.timestamp)?;
         map.serialize_entry("metricName", &self.row.name)?;
-        for (name, value) in self.labels.iter() {
+        for (name, value) in self.row.labels.iter() {
             map.serialize_entry(name, value)?;
+        }
+        if let Some(host) = self.host {
+            map.serialize_entry("host", host)?;
+        }
+        if let Some(instance) = self.instance {
+            map.serialize_entry("instance", instance)?;
         }
         if let Some(value) = self.scalar {
             map.serialize_entry("val", &value)?;
