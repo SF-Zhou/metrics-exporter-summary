@@ -464,7 +464,10 @@ struct Counters {
 struct Shared {
     config: CollectorConfig,
     state: Mutex<State>,
+    // Only workers that can consume a queued batch may receive the single
+    // admission notification. Retry sleepers only need shutdown notifications.
     wake: Condvar,
+    retry_wake: Condvar,
     counters: Counters,
     #[cfg(feature = "self-metrics")]
     metrics: once_cell::sync::OnceCell<Box<self_metrics::Metrics>>,
@@ -473,15 +476,28 @@ struct Shared {
     connections: Arc<Semaphore>,
     token: Option<String>,
 }
+impl Shared {
+    fn close(&self, deadline: Option<Instant>) {
+        let mut state = self.state.lock().unwrap();
+        state.closing = true;
+        if let Some(deadline) = deadline {
+            state.shutdown_deadline = Some(
+                state
+                    .shutdown_deadline
+                    .map_or(deadline, |old| old.min(deadline)),
+            );
+        }
+        self.wake.notify_all();
+        self.retry_wake.notify_all();
+    }
+}
 struct Owner {
     shared: Arc<Shared>,
     workers: Mutex<Vec<thread::JoinHandle<()>>>,
 }
 impl Drop for Owner {
     fn drop(&mut self) {
-        let mut state = self.shared.state.lock().unwrap();
-        state.closing = true;
-        self.shared.wake.notify_all();
+        self.shared.close(None);
     }
 }
 #[derive(Clone)]
@@ -611,6 +627,7 @@ impl Collector {
                 oldest_pending: HashMap::default(),
             }),
             wake: Condvar::new(),
+            retry_wake: Condvar::new(),
             counters: Counters::default(),
             #[cfg(feature = "self-metrics")]
             metrics: once_cell::sync::OnceCell::new(),
@@ -634,8 +651,7 @@ impl Collector {
                 }) {
                 Ok(handle) => handles.push(handle),
                 Err(e) => {
-                    shared.state.lock().unwrap().closing = true;
-                    shared.wake.notify_all();
+                    shared.close(None);
                     return Err(ConfigError(e.to_string()));
                 }
             }
@@ -963,16 +979,7 @@ impl Collector {
     /// pending work from batches already dropped after acceptance. A custom writer
     /// that ignores its deadline can outlive this call; it is not forcibly stopped.
     pub async fn shutdown(&self, deadline: Instant) -> ShutdownReport {
-        {
-            let mut state = self.shared().state.lock().unwrap();
-            state.closing = true;
-            state.shutdown_deadline = Some(
-                state
-                    .shutdown_deadline
-                    .map_or(deadline, |old| old.min(deadline)),
-            );
-            self.shared().wake.notify_all();
-        }
+        self.shared().close(Some(deadline));
         loop {
             let done = self.shared().state.lock().unwrap().active_workers == 0;
             if done || Instant::now() >= deadline {
@@ -1177,7 +1184,7 @@ fn worker(shared: &Arc<Shared>, writer: &mut dyn GroupWriter) {
                             break;
                         }
                         state = shared
-                            .wake
+                            .retry_wake
                             .wait_timeout(state, wake_at.saturating_duration_since(Instant::now()))
                             .unwrap()
                             .0;

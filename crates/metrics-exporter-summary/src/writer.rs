@@ -7,6 +7,7 @@ use metrics_summary_core::{Batch, BatchId, CommitOutcome, ErrorKind, Sink, Write
 use parking_lot::{Condvar, Mutex};
 use std::{
     collections::VecDeque,
+    hash::BuildHasher,
     sync::{atomic::Ordering, Arc},
     time::{Duration, Instant},
 };
@@ -295,21 +296,7 @@ fn write_with_retry(
         if attempt + 1 == shared.config.max_write_attempts {
             break;
         }
-        let base = shared
-            .config
-            .retry_initial_backoff
-            .saturating_mul(1u32 << attempt.min(30))
-            .min(shared.config.retry_max_backoff);
-        let mix = batch
-            .id
-            .sequence
-            .wrapping_mul(0x9e3779b97f4a7c15)
-            .wrapping_add(attempt as u64);
-        let jitter = Duration::from_nanos((base.as_nanos() / 4).min(u64::MAX as u128) as u64)
-            .mul_f64((mix % 1000) as f64 / 1000.0);
-        let wait = base
-            .saturating_add(jitter)
-            .min(shared.config.retry_max_backoff);
+        let wait = retry_delay(&shared.config, batch.id, attempt);
         let remaining = total_deadline.saturating_duration_since(Instant::now());
         if wait >= remaining {
             break;
@@ -318,4 +305,61 @@ fn write_with_retry(
         std::thread::sleep(wait);
     }
     Err(last)
+}
+
+fn retry_delay(config: &crate::Config, id: BatchId, attempt: usize) -> Duration {
+    let base = config
+        .retry_initial_backoff
+        .saturating_mul(1u32 << attempt.min(30));
+    // Jitter over the top fifth of the capped window. This preserves the
+    // original [base, 1.25 * base] range until the ceiling hits the cap.
+    let ceiling = base.saturating_add(base / 4).min(config.retry_max_backoff);
+    // Aligned sampling can give many recorders the same sequence and attempt.
+    let mix = foldhash::fast::FixedState::default().hash_one((id, attempt));
+    ceiling - (ceiling / 5).mul_f64((mix % 1000) as f64 / 1000.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Config;
+    use uuid::Uuid;
+
+    #[test]
+    fn retry_jitter_spreads_sessions_even_at_the_cap() {
+        let config = Config::default();
+        for (attempt, lower, upper) in [(0, 100, 125), (1, 200, 250), (5, 1600, 2000)] {
+            let range = Duration::from_millis(lower)..=Duration::from_millis(upper);
+            let delays = (1..=16)
+                .map(|session| {
+                    let id = BatchId {
+                        source_session_id: Uuid::from_u128(session),
+                        sequence: 1,
+                    };
+                    let delay = retry_delay(&config, id, attempt);
+                    assert_eq!(retry_delay(&config, id, attempt), delay);
+                    assert!(range.contains(&delay));
+                    delay
+                })
+                .collect::<std::collections::BTreeSet<_>>();
+            assert!(delays.len() > 1);
+        }
+    }
+
+    #[test]
+    fn retry_delay_stays_positive_and_bounded_at_extreme_limits() {
+        let id = BatchId {
+            source_session_id: Uuid::nil(),
+            sequence: u64::MAX,
+        };
+        for cap in [Duration::from_nanos(1), Duration::MAX] {
+            let config = Config {
+                retry_initial_backoff: cap,
+                retry_max_backoff: cap,
+                ..Config::default()
+            };
+            let delay = retry_delay(&config, id, usize::MAX);
+            assert!((cap - cap / 5..=cap).contains(&delay));
+        }
+    }
 }
