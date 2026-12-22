@@ -146,6 +146,44 @@ fn cached_scalar_handles_do_not_allocate() {
 }
 
 #[test]
+fn cached_registry_lookups_do_not_flatten_prefixed_labels() {
+    use metrics::{Key, Label, Level, Metadata, Recorder};
+
+    let (sink, _) = MemorySink::new(Retention::default()).unwrap();
+    let (recorder, control) = Builder::for_service("zero-alloc", "worker")
+        .unwrap()
+        .build(sink)
+        .unwrap();
+    let meta = Metadata::new(module_path!(), Level::INFO, Some(module_path!()));
+    for count in [2, 7, 8, 10] {
+        let labels: Vec<_> = (0..count)
+            .map(|i| Label::new(format!("k{i}"), "v"))
+            .collect();
+        let flat = Key::from_parts("prefixed", labels.clone());
+        let _ = recorder.register_counter(&flat, &meta);
+
+        // Only measure the first lookup of each probe. A second lookup could
+        // reuse a flat copy created by the first one.
+        let mut reversed = labels.clone();
+        reversed.reverse();
+        let probes = [labels, reversed].map(|mut labels| {
+            let suffix = labels.split_off(count / 2);
+            Key::from_parts("prefixed", labels).with_extra_labels(suffix)
+        });
+        reset_violation_count();
+        assert_no_alloc(|| {
+            for key in &probes {
+                recorder.register_counter(key, &meta).increment(1);
+            }
+        });
+        assert_eq!(violation_count(), 0, "label count {count}");
+    }
+    assert_eq!(control.diagnostics().registered_series, 4);
+    assert_eq!(control.diagnostics().registrations_rejected, 0);
+    assert!(control.shutdown_default().unwrap().is_success());
+}
+
+#[test]
 fn cached_registry_lookups_with_many_labels_do_not_allocate() {
     use metrics::{Key, Label, Level, Metadata, Recorder};
 

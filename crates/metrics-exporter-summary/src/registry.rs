@@ -9,7 +9,9 @@ use crate::{
     Config,
 };
 use hashbrown::{hash_table::Entry, HashTable};
-use metrics::{Counter, Gauge, Histogram, Key, KeyName, Metadata, Recorder, SharedString, Unit};
+use metrics::{
+    Counter, Gauge, Histogram, Key, KeyName, Label, Metadata, Recorder, SharedString, Unit,
+};
 use metrics_summary_core::{
     effective_labels, Batch, BatchId, Labels, MetricKind, MetricValue, Row, Sink, Source,
     MODEL_VERSION,
@@ -43,14 +45,47 @@ pub(crate) fn is_suppressed() -> bool {
 
 const FAST_SHARDS: usize = 16;
 
-/// Order-independent `metrics::Key` equality without `Key::eq`'s `>= 8`-label `Vec` allocations.
-/// Admitted keys contain no duplicate label names, so equal length plus inclusion proves equality.
+/// `metrics` 0.25 compares up to seven labels on the stack. For larger,
+/// reordered sets, `Key::eq` allocates two vectors to sort the labels.
+#[inline]
 fn keys_equal_no_alloc(stored: &Key, probe: &Key) -> bool {
+    if stored.labels().len() < 8 {
+        return stored == probe;
+    }
     if stored.get_hash() != probe.get_hash() || stored.name() != probe.name() {
         return false;
     }
-    let (la, lb) = (stored.labels().as_slice(), probe.labels().as_slice());
-    la.len() == lb.len() && (la == lb || la.iter().all(|label| lb.contains(label)))
+    // Only the cached key is always flat. Calling as_slice() on the probe
+    // would allocate a copy the first time a shared prefix is encountered.
+    labels_match(stored.labels().as_slice(), probe)
+}
+
+fn labels_match(stored: &[Label], probe: &Key) -> bool {
+    let mut labels = probe.labels();
+    if stored.len() != labels.len() {
+        return false;
+    }
+    // Static and shared strings often have identical storage across lookups.
+    let same = |a: &str, b: &str| std::ptr::eq(a, b) || a == b;
+    if labels
+        .by_ref()
+        .zip(stored)
+        .all(|(a, b)| same(a.key(), b.key()) && same(a.value(), b.value()))
+    {
+        return true;
+    }
+
+    // Admitted labels are unique. Track each match once so duplicates cannot
+    // hide a missing label. One pass covers the default limit of 32 labels.
+    stored.chunks(u64::BITS as usize).all(|chunk| {
+        let mut seen = 0u64;
+        for label in probe.labels() {
+            if let Some(i) = chunk.iter().position(|other| label == other) {
+                seen |= 1 << i;
+            }
+        }
+        seen.count_ones() as usize == chunk.len()
+    })
 }
 
 #[repr(align(128))]
@@ -562,8 +597,12 @@ impl SummaryRecorder {
             ) {
                 Entry::Occupied(entry) => entry.get().1.clone(),
                 Entry::Vacant(slot) => {
+                    // Copy only the admitted labels. Retaining a shared array or
+                    // prefix tree would also pin spare capacity in caller strings.
+                    let labels = key.labels().cloned().collect::<Vec<_>>();
+                    let cached = Key::from_parts(series.name.clone(), labels);
                     let handle = make(series);
-                    slot.insert((key.to_retained(), handle.clone()));
+                    slot.insert((cached, handle.clone()));
                     handle
                 }
             },
@@ -788,7 +827,6 @@ impl Recorder for SummaryRecorder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use metrics::Label;
     use metrics_summary_sink_memory::MemorySink;
     use MetricKind::{Counter, Gauge, Histogram};
 
@@ -800,21 +838,46 @@ mod tests {
     }
 
     #[test]
-    fn fast_cache_matches_permutations_rejects_duplicates_and_clears_on_shutdown() {
-        let mk = |labels: Vec<Label>| Key::from_parts("http.requests", labels);
-        let stored = mk((0..10)
-            .map(|i| Label::new(format!("k{i}"), format!("v{i}")))
-            .collect());
-        let rev = mk((0..10)
-            .rev()
-            .map(|i| Label::new(format!("k{i}"), format!("v{i}")))
-            .collect());
-        let dup = mk((0..10).map(|_| Label::new("k0", "v0")).collect());
-        let diff = mk((0..10).map(|i| Label::new(format!("k{i}"), "x")).collect());
-        assert!(keys_equal_no_alloc(&stored, &rev));
-        assert!(!keys_equal_no_alloc(&stored, &dup));
-        assert!(!keys_equal_no_alloc(&stored, &diff));
+    fn fast_cache_does_not_retain_shared_label_storage() {
+        let (sink, _) = MemorySink::new(Default::default()).unwrap();
+        let (recorder, control) = Builder::for_service("fast", "w")
+            .unwrap()
+            .build(sink)
+            .unwrap();
+        let meta = Metadata::new(module_path!(), metrics::Level::INFO, None);
+        let mut value = String::with_capacity(64 * 1024);
+        value.push('v');
+        let labels: Arc<[Label]> = [Label::new("k", value)].into();
+        let storage = Arc::downgrade(&labels);
+        {
+            let key = Key::from_shared_labels("shared", labels);
+            let extended = key.with_extra_labels(vec![Label::new("extra", "x")]);
+            recorder.register_counter(&key, &meta).increment(1);
+            recorder.register_counter(&extended, &meta).increment(1);
+        }
+        assert_eq!(control.diagnostics().registered_series, 2);
+        assert!(storage.upgrade().is_none());
+        assert!(control.shutdown_default().unwrap().is_success());
+    }
 
+    #[test]
+    fn cached_labels_match_permutations_beyond_one_mask() {
+        let mk = |labels: Vec<Label>| Key::from_parts("http.requests", labels);
+        let mut labels: Vec<_> = (0..65).map(|i| Label::new(format!("k{i}"), "v")).collect();
+        let stored = mk(labels.clone());
+        labels.reverse();
+        assert!(keys_equal_no_alloc(&stored, &mk(labels.clone())));
+
+        // Exercise the last chunk independently of the hash prefilter.
+        let flat = stored.labels().as_slice();
+        labels[0] = Label::new("k64", "different");
+        assert!(!labels_match(flat, &mk(labels.clone())));
+        labels[0] = labels[1].clone();
+        assert!(!labels_match(flat, &mk(labels)));
+    }
+
+    #[test]
+    fn fast_cache_clears_on_shutdown() {
         let (sink, _) = MemorySink::new(Default::default()).unwrap();
         let (recorder, control) = Builder::for_service("fast", "w")
             .unwrap()
