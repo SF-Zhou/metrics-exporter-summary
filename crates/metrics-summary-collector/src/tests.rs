@@ -460,6 +460,59 @@ async fn retries_keep_identity_and_permanent_failure_is_diagnosed_and_readmitted
 }
 
 #[tokio::test]
+async fn full_group_wakes_a_writer_during_another_writers_backoff() {
+    let record = Arc::new(Record::default());
+    record.failures.store(1, Ordering::SeqCst);
+    let cfg = CollectorConfig {
+        group_max_rows: 2,
+        // Both waits outlast the test's ACK budget, so a timer cannot mask
+        // a missed wakeup. Shutdown must also interrupt the long backoff.
+        group_max_delay_ms: 30_000,
+        retry_backoff_ms: 30_000,
+        ..config()
+    };
+    let collector = Collector::new(
+        cfg,
+        None,
+        vec![
+            Box::new(Writer(record.clone())),
+            Box::new(Writer(record.clone())),
+        ],
+    )
+    .unwrap();
+    let mut full = batch(1).into_data();
+    full.rows.push(Row {
+        metric_id: 2,
+        name: "requests_other".into(),
+        ..full.rows[0].clone()
+    });
+    let ack = collector
+        .submit(full.into(), AckPolicy::Enqueued, deadline())
+        .await;
+    assert_eq!(ack.status, Status::Ok as i32);
+    until(|| collector.diagnostics().retrying_batches == 1).await;
+
+    let ack = collector
+        .submit(batch(2), AckPolicy::Enqueued, deadline())
+        .await;
+    assert_eq!(ack.status, Status::Ok as i32);
+    // Give the available worker a chance to start waiting for the rest of
+    // the group. The assertion also holds if both arrivals precede that wait.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let ack = collector
+        .submit(batch(3), AckPolicy::ClickHouseConfirmed, deadline())
+        .await;
+    assert_eq!(ack.status, Status::Ok as i32);
+    assert_eq!(collector.diagnostics().clickhouse_confirmed_batches, 2);
+    assert_eq!(collector.diagnostics().retrying_batches, 1);
+
+    collector.shutdown(Instant::now()).await;
+    until(|| collector.diagnostics().pending_batches == 0).await;
+    assert_eq!(collector.diagnostics().dropped_after_acceptance, 1);
+    assert_eq!(record.attempts.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
 async fn retry_deadline_during_backoff_does_not_count_another_attempt() {
     let record = Arc::new(Record::default());
     record.failures.store(1, Ordering::SeqCst);

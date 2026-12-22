@@ -42,9 +42,11 @@ pub struct Config {
     pub retry_deadline: Duration,
     /// Maximum sink attempts, including the first.
     pub max_write_attempts: usize,
-    /// Initial exponential retry delay, with bounded deterministic jitter.
+    /// Initial exponential retry delay. Jitter is deterministic per session,
+    /// batch sequence and attempt. It adds up to 25% before the cap applies.
     pub retry_initial_backoff: Duration,
-    /// Maximum delay between attempts.
+    /// Maximum delay between attempts. Once capped, retries are spread
+    /// between 80% and 100% of this limit.
     pub retry_max_backoff: Duration,
     /// Default budget used by `Control::shutdown_default`.
     pub shutdown_timeout: Duration,
