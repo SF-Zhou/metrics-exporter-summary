@@ -325,6 +325,14 @@ pub(crate) struct Registry {
     next_metric_id: u64,
     pub epoch: u64,
 }
+
+impl Registry {
+    pub fn scalar_count(&self) -> usize {
+        // Histogram indices are dense and series live for the whole session.
+        self.series.len() - self.next_histogram_index
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Description {
     unit: Option<String>,
