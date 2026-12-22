@@ -6,7 +6,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
-homepage.workspace = true
 repository.workspace = true
 documentation = "https://docs.rs/metrics-summary-sink-remote"
 
@@ -16,18 +15,21 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = ["http", "foldhash"]
-foldhash = ["metrics-summary-protocol/foldhash"]
-http = ["dep:reqwest", "dep:url"]
-tcp = []
+foldhash = ["metrics-summary-protocol?/foldhash"]
+http = ["dep:bytes", "dep:metrics-summary-core", "dep:metrics-summary-protocol", "dep:thiserror", "dep:reqwest", "dep:url"]
+tcp = ["dep:bytes", "dep:metrics-summary-core", "dep:metrics-summary-protocol", "dep:thiserror"]
+
 [dependencies]
-bytes.workspace = true
-metrics-summary-core.workspace = true
-metrics-summary-protocol.workspace = true
+bytes = { workspace = true, optional = true }
+metrics-summary-core = { workspace = true, optional = true }
+metrics-summary-protocol = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
-thiserror.workspace = true
+thiserror = { workspace = true, optional = true }
+
 [lints]
 workspace = true
+
 [dev-dependencies]
 metrics-exporter-summary.workspace = true
 uuid.workspace = true

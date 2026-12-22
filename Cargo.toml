@@ -8,7 +8,6 @@ edition = "2021"
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"
 authors = ["SF-Zhou <sfzhou.scut@gmail.com>"]
-homepage = "https://github.com/SF-Zhou/metrics-exporter-summary"
 repository = "https://github.com/SF-Zhou/metrics-exporter-summary"
 
 [workspace.dependencies]
@@ -19,7 +18,6 @@ metrics-summary-sink-memory = { path = "crates/metrics-summary-sink-memory", ver
 metrics-summary-sink-clickhouse = { path = "crates/metrics-summary-sink-clickhouse", version = "0.1.0-rc.1", default-features = false }
 metrics-summary-protocol = { path = "crates/metrics-summary-protocol", version = "0.1.0-rc.1", default-features = false }
 metrics-summary-sink-remote = { path = "crates/metrics-summary-sink-remote", version = "0.1.0-rc.1", default-features = false }
-metrics-summary-collector = { path = "crates/metrics-summary-collector", version = "0.1.0-rc.1" }
 metrics = "0.25"
 tdigest = "1.1"
 serde = { version = "1.0", features = ["derive"] }
@@ -41,7 +39,6 @@ hyper = { version = "1.13", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "service"] }
 tower = "0.5"
 bytes = "1.12"
-http = "1.6"
 url = "2.5"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
