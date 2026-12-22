@@ -2,7 +2,7 @@
 
 The seven crates use one version in `[workspace.package]`; update the matching
 versions in `[workspace.dependencies]` together when preparing a release. Library
-consumers require Rust 1.95 or newer. Use the current stable Cargo for workspace
+consumers require Rust 1.100 or newer. Use the current stable Cargo for workspace
 packaging and publishing.
 
 Application-to-collector requests and ACKs use the defined MessagePack wire
@@ -15,10 +15,10 @@ the publish command. Retain a copy with the release artifacts so dependency
 versions can be reproduced later.
 
 ```sh
-cargo +1.95.0 generate-lockfile
+cargo +1.100.0 generate-lockfile
 cargo fmt --all -- --check
 cargo test --workspace --all-features --locked
-cargo +1.95.0 test --workspace --all-features --locked
+cargo +1.100.0 test --workspace --all-features --locked
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 RUSTDOCFLAGS="-Dwarnings -Dmissing_docs" cargo doc --workspace --all-features --no-deps --locked
 cargo test --workspace --all-features --doc --locked

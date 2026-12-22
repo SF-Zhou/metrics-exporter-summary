@@ -19,7 +19,7 @@ The workspace contains seven crates:
 | `metrics-summary-collector` | Authenticated bounded ingestion, grouping and database writes | [docs.rs](https://docs.rs/metrics-summary-collector) |
 
 [DESIGN.md](DESIGN.md) describes the behavioral contract and deployment limits.
-Rust 1.95 or newer is required. `Cargo.lock` is generated locally and is not
+Rust 1.100 or newer is required. `Cargo.lock` is generated locally and is not
 tracked. Generate it before using `--locked`; subsequent commands then reuse
 that resolution. Retain the generated lockfile with build or benchmark artifacts
 when you need to reproduce their dependency versions.
@@ -264,11 +264,11 @@ including errors from retries that subsequently recovered.
 ## Verification
 
 ```sh
-cargo +1.95.0 generate-lockfile
+cargo +1.100.0 generate-lockfile
 cargo fmt --all -- --check
 cargo test --workspace --all-features --locked
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-cargo +1.95.0 check --workspace --all-targets --all-features --locked
+cargo +1.100.0 check --workspace --all-targets --all-features --locked
 cargo bench -p metrics-exporter-summary --bench recording --locked
 ```
 

@@ -711,6 +711,6 @@ t-digest 不承诺通用的固定相对误差。要验证顺序、重复值、�
 4. HTTP/TCP 的 TLS 代理、collector 合批、重试、关闭预算，以及部署所需的 ACK 策略；默认 Enqueued 不等于持久交付。
 5. 实际生产环境的分位数误差、热路径延迟、最终入库延迟与内存观测。公开基准不替代业务现场容量验证。
 
-三种后端和多 crate 均在当前仓库实现。MSRV 为 Rust 1.95，依赖版本约束由各 `Cargo.toml` 声明；workspace 使用考虑 `rust-version` 的 resolver 3。`Cargo.lock` 在本地生成且不纳入版本控制。CI、镜像构建和发布验证先生成 lockfile，再用 `--locked` 保持同一次验证的解析结果；需要复现时应随构建产物保存该文件。ClickHouse 验证版本为 26.8.6.5 LTS，DDL、查询及真实集成测试在 `deploy/clickhouse` 和相关 crate 测试目录中。发布到外部 registry 或修改已有生产库不属于当前交付。
+三种后端和多 crate 均在当前仓库实现。MSRV 为 Rust 1.100，依赖版本约束由各 `Cargo.toml` 声明；workspace 使用考虑 `rust-version` 的 resolver 3。`Cargo.lock` 在本地生成且不纳入版本控制。CI、镜像构建和发布验证先生成 lockfile，再用 `--locked` 保持同一次验证的解析结果；需要复现时应随构建产物保存该文件。ClickHouse 验证版本为 26.8.6.5 LTS，DDL、查询及真实集成测试在 `deploy/clickhouse` 和相关 crate 测试目录中。发布到外部 registry 或修改已有生产库不属于当前交付。
 
 HTTP/TCP wire v1 使用 MessagePack，拒绝压缩消息以保证接收和解码限额可直接核算；以后增加压缩需要独立协议能力协商和解压预算。collector 监听地址由部署配置，模板使用 `0.0.0.0:9091` 提供直接 HTTP；应用也可以使用直接 TCP，或按需经 HTTPS 代理/TCP TLS 隧道连接。服务 binary 在所有连接方式下均要求 Bearer token 认证。HTTP 为默认 feature，TCP 通过 `tcp` feature 启用，二者复用同一身份、验证、ACK 和合批生命周期。部署模板、健康/诊断、优雅退出和认证配置见 `deploy/collector`。

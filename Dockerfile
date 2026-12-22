@@ -1,4 +1,4 @@
-FROM rust:1.95-bookworm AS build
+FROM rust:1.100-bookworm AS build
 WORKDIR /build
 COPY Cargo.toml ./
 COPY crates ./crates
