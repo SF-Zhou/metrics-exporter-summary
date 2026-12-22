@@ -102,7 +102,7 @@
 //! well; this crate only checks the byte slice it receives.
 #![warn(missing_docs)]
 
-use metrics_summary_core::{Batch, BatchId, MetricValue, Row, Source, ValidationLimits};
+use metrics_summary_core::{Batch, BatchId, Labels, MetricValue, Row, Source, ValidationLimits};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use uuid::Uuid;
@@ -401,13 +401,15 @@ fn entries<'a>(map: impl Iterator<Item = (&'a String, &'a String)>) -> Vec<wire:
     })
     .collect()
 }
-fn map(entries: Vec<wire::Entry>) -> Result<BTreeMap<String, String>, ProtocolError> {
+fn compact_pairs(entries: Vec<wire::Entry>) -> impl Iterator<Item = (String, String)> {
+    entries
+        .into_iter()
+        .map(|entry| (compact(entry.key), compact(entry.value)))
+}
+fn attributes(entries: Vec<wire::Entry>) -> Result<BTreeMap<String, String>, ProtocolError> {
     let mut map = BTreeMap::new();
-    for entry in entries {
-        if map
-            .insert(compact(entry.key), compact(entry.value))
-            .is_some()
-        {
+    for (key, value) in compact_pairs(entries) {
+        if map.insert(key, value).is_some() {
             return Err(invalid("duplicate key"));
         }
     }
@@ -668,7 +670,7 @@ pub fn decode_request(
             application: compact(source.application),
             instance: compact(source.instance),
             hostname: compact(source.hostname),
-            attributes: map(source.attributes)?,
+            attributes: attributes(source.attributes)?,
         },
         timestamp: required(r.timestamp)?,
         duration_ns: required(r.duration_ns)?,
@@ -679,7 +681,8 @@ pub fn decode_request(
                 Ok(Row {
                     metric_id: required(r.metric_id)?,
                     name: r.name.into(),
-                    labels: map(r.labels)?.into(),
+                    labels: Labels::try_from(compact_pairs(r.labels).collect::<Vec<_>>())
+                        .map_err(|e| invalid(e.message))?,
                     unit: r.unit.map(compact),
                     value: match required(r.value)? {
                         wire::Value::Histogram(h) => MetricValue::HistogramSummary {

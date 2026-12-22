@@ -6,8 +6,10 @@ use std::{collections::BTreeMap, mem::size_of, ops::Index, sync::Arc};
 
 type Entry = (String, String);
 
-/// Shared, immutable label pairs, sorted by key. Construct from a `BTreeMap`
-/// or an array of owned pairs. Clones share the entire allocation.
+/// Shared, immutable label pairs, sorted by key. Clones share the entire allocation.
+///
+/// Construct from a `BTreeMap` or an array of owned pairs. Use [`Labels::try_from`]
+/// with a vector of pairs to reject duplicate keys.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Hash, Deserialize)]
 #[serde(from = "BTreeMap<String, String>")]
 pub struct Labels(Arc<[Entry]>);
@@ -15,6 +17,22 @@ pub struct Labels(Arc<[Entry]>);
 impl From<BTreeMap<String, String>> for Labels {
     fn from(map: BTreeMap<String, String>) -> Self {
         Self(map.into_iter().collect())
+    }
+}
+
+/// Accepts pairs in any order and rejects repeated keys, even for equal values.
+impl TryFrom<Vec<Entry>> for Labels {
+    type Error = ValidationError;
+
+    fn try_from(mut pairs: Vec<Entry>) -> Result<Self, Self::Error> {
+        // The encoder already emits keys in strictly increasing order.
+        if !pairs.is_sorted_by(|a, b| a.0 < b.0) {
+            pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            if pairs.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+                return Err(ValidationError::new("row.labels", "duplicate key"));
+            }
+        }
+        Ok(Self(pairs.into()))
     }
 }
 
