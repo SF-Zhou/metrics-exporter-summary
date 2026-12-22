@@ -6,7 +6,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
-homepage.workspace = true
 repository.workspace = true
 documentation = "https://docs.rs/metrics-summary-sink-memory"
 
@@ -23,3 +22,6 @@ parking_lot.workspace = true
 
 [dev-dependencies]
 uuid.workspace = true
+
+[lints]
+workspace = true
