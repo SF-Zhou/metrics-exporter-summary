@@ -8,7 +8,7 @@
 //! # Request and acknowledgement round trip
 //!
 //! ```
-//! use metrics_summary_core::{Batch, BatchId, MetricValue, Row, Source, MODEL_VERSION};
+//! use metrics_summary_core::{Batch, BatchData, BatchId, MetricValue, Row, Source, MODEL_VERSION};
 //! use metrics_summary_protocol::{
 //!     ack, decode_ack, decode_request, encode_ack, encode_request, validate_ack,
 //!     AckPolicy, ProtocolLimits, Status,
@@ -17,7 +17,7 @@
 //! use uuid::Uuid;
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! let batch = Batch {
+//! let batch = Batch::from(BatchData {
 //!     model_version: MODEL_VERSION,
 //!     id: BatchId {
 //!         source_session_id: Uuid::new_v4(),
@@ -34,11 +34,11 @@
 //!     rows: vec![Row {
 //!         metric_id: 1,
 //!         name: "requests.completed".into(),
-//!         labels: BTreeMap::from([("tag".into(), "success".into())]),
+//!         labels: [("tag".into(), "success".into())].into(),
 //!         unit: None,
 //!         value: MetricValue::CounterDelta { delta_value: 42 },
 //!     }],
-//! };
+//! });
 //! let limits = ProtocolLimits::default();
 //! let requested = AckPolicy::Enqueued;
 //! let payload = encode_request(&batch, requested, &limits)?;
@@ -394,13 +394,12 @@ pub mod wire {
         pub message: String,
     }
 }
-fn entries(map: &BTreeMap<String, String>) -> Vec<wire::Entry> {
-    map.iter()
-        .map(|(key, value)| wire::Entry {
-            key: key.clone(),
-            value: value.clone(),
-        })
-        .collect()
+fn entries<'a>(map: impl Iterator<Item = (&'a String, &'a String)>) -> Vec<wire::Entry> {
+    map.map(|(key, value)| wire::Entry {
+        key: key.clone(),
+        value: value.clone(),
+    })
+    .collect()
 }
 fn map(entries: Vec<wire::Entry>) -> Result<BTreeMap<String, String>, ProtocolError> {
     let mut map = BTreeMap::new();
@@ -455,7 +454,7 @@ pub fn request(batch: &Batch, policy: AckPolicy) -> wire::Request {
             application: batch.source.application.clone(),
             instance: batch.source.instance.clone(),
             hostname: batch.source.hostname.clone(),
-            attributes: entries(&batch.source.attributes),
+            attributes: entries(batch.source.attributes.iter()),
         }),
         timestamp: Some(batch.timestamp),
         duration_ns: Some(batch.duration_ns),
@@ -464,8 +463,8 @@ pub fn request(batch: &Batch, policy: AckPolicy) -> wire::Request {
             .iter()
             .map(|r| wire::Row {
                 metric_id: Some(r.metric_id),
-                name: r.name.clone(),
-                labels: entries(&r.labels),
+                name: r.name.to_string(),
+                labels: entries(r.labels.iter()),
                 unit: r.unit.clone(),
                 value: Some(match r.value {
                     MetricValue::HistogramSummary {
@@ -589,7 +588,7 @@ pub fn decode_request(
     }
     let policy = AckPolicy::try_from(r.ack_policy).map_err(|_| invalid("unknown ACK policy"))?;
     let source = required(r.source)?;
-    let batch = Batch {
+    let batch = Batch::from(metrics_summary_core::BatchData {
         model_version: r.model_version,
         id: required(r.id)?.try_into()?,
         source: Source {
@@ -606,8 +605,8 @@ pub fn decode_request(
             .map(|r| {
                 Ok(Row {
                     metric_id: required(r.metric_id)?,
-                    name: compact(r.name),
-                    labels: map(r.labels)?,
+                    name: r.name.into(),
+                    labels: map(r.labels)?.into(),
                     unit: r.unit.map(compact),
                     value: match required(r.value)? {
                         wire::Value::Histogram(h) => MetricValue::HistogramSummary {
@@ -632,7 +631,7 @@ pub fn decode_request(
             .collect::<Result<Vec<_>, ProtocolError>>()?
             .into_boxed_slice()
             .into_vec(),
-    };
+    });
     batch
         .validate(&limits.validation)
         .map_err(|e| invalid(e.to_string()))?;

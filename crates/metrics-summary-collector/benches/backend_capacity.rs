@@ -14,7 +14,6 @@ use metrics_summary_sink_clickhouse::{
 use metrics_summary_sink_remote::{AckPolicy, Endpoint, RemoteConfig, RemoteSink};
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
     net::SocketAddr,
     sync::{Arc, Barrier, Mutex},
     thread,
@@ -222,7 +221,7 @@ fn burst(endpoint: Endpoint, policy: AckPolicy, application: &str) -> Value {
         let source = Source::new(application, format!("source-{source}")).unwrap();
         workers.push(thread::spawn(move || {
             let source_session_id = Uuid::new_v4();
-            let batch = Arc::new(Batch {
+            let batch = Arc::new(Batch::from(metrics_summary_core::BatchData {
                 model_version: MODEL_VERSION,
                 id: BatchId {
                     source_session_id,
@@ -235,8 +234,8 @@ fn burst(endpoint: Endpoint, policy: AckPolicy, application: &str) -> Value {
                 rows: (1..=1000)
                     .map(|metric_id| Row {
                         metric_id,
-                        name: format!("burst.{metric_id}"),
-                        labels: BTreeMap::new(),
+                        name: format!("burst.{metric_id}").into(),
+                        labels: Default::default(),
                         unit: None,
                         value: MetricValue::HistogramSummary {
                             count: 1,
@@ -250,7 +249,7 @@ fn burst(endpoint: Endpoint, policy: AckPolicy, application: &str) -> Value {
                         },
                     })
                     .collect(),
-            });
+            }));
             let mut sink = remote(endpoint, policy);
             start.wait();
             let started = Instant::now();

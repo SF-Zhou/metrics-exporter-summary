@@ -62,7 +62,7 @@ async fn sigterm_drains_confirmed_ack_and_exits_successfully() {
             .is_ok_and(|r| r.status().is_success())
     })
     .await;
-    let batch = Batch {
+    let batch = Batch::from(metrics_summary_core::BatchData {
         model_version: 1,
         id: BatchId {
             source_session_id: Uuid::new_v4(),
@@ -77,7 +77,7 @@ async fn sigterm_drains_confirmed_ack_and_exits_successfully() {
         timestamp: 1_790_000_001_123_456_789,
         duration_ns: 1_000_000_000,
         rows: vec![],
-    };
+    });
     let encoded = encode_request(
         &batch,
         AckPolicy::ClickHouseConfirmed,

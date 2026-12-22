@@ -10,7 +10,8 @@ use crate::{
 };
 use metrics::{Counter, Gauge, Histogram, Key, KeyName, Metadata, Recorder, SharedString, Unit};
 use metrics_summary_core::{
-    effective_labels, Batch, BatchId, MetricKind, MetricValue, Row, Sink, Source, MODEL_VERSION,
+    effective_labels, Batch, BatchId, Labels, MetricKind, MetricValue, Row, Sink, Source,
+    MODEL_VERSION,
 };
 use parking_lot::{Mutex, RwLock};
 use std::{
@@ -76,14 +77,12 @@ impl Builder {
     /// Starts a locally usable recorder; does not install global process state.
     pub fn build<S: Sink>(self, sink: S) -> Result<(SummaryRecorder, Control), BuildError> {
         self.config.validate()?;
-        self.source
-            .validate(&self.config.validation)
-            .map_err(|e| BuildError(e.to_string()))?;
-        effective_labels(&self.source, &BTreeMap::new(), &self.config.validation)
-            .map_err(|e| BuildError(e.to_string()))?;
+        let default_labels =
+            effective_labels(&self.source, &Labels::default(), &self.config.validation)
+                .map_err(|e| BuildError(e.to_string()))?;
         let session = Uuid::new_v4();
         let started_at = Instant::now();
-        let empty = Batch {
+        let empty = Batch::from(metrics_summary_core::BatchData {
             model_version: MODEL_VERSION,
             id: BatchId {
                 source_session_id: session,
@@ -93,12 +92,13 @@ impl Builder {
             timestamp: self.clock.unix_nanos(),
             duration_ns: 0,
             rows: vec![],
-        };
+        });
         empty
             .validate(&self.config.validation)
             .map_err(|e| BuildError(e.to_string()))?;
         let shared = Arc::new(Shared {
             source: self.source,
+            default_labels,
             session,
             started_at,
             compressor: Compressor::start(&self.config)?,
@@ -138,6 +138,7 @@ impl SummaryRecorder {
 
 pub(crate) struct Shared {
     pub source: Source,
+    default_labels: Labels,
     pub session: Uuid,
     pub started_at: Instant,
     pub config: Config,
@@ -201,8 +202,8 @@ pub(crate) struct Identity {
     // Counter and Gauge share the scalar table. Distinguish instrument types
     // at binding so both cannot claim the same stored name and labels.
     distribution: bool,
-    name: String,
-    labels: BTreeMap<String, String>,
+    name: Arc<str>,
+    labels: Labels,
 }
 
 #[derive(Default)]
@@ -211,7 +212,7 @@ pub(crate) struct Registry {
     pub producers: HashMap<u64, Arc<Producer>>,
     pub next_producer_id: u64,
     next_histogram_index: usize,
-    descriptions: HashMap<(MetricKind, String), Arc<RwLock<Description>>>,
+    descriptions: HashMap<(MetricKind, Arc<str>), Arc<RwLock<Description>>>,
     description_bytes: usize,
     reserved_batch_bytes: usize,
     next_metric_id: u64,
@@ -226,8 +227,8 @@ pub(crate) struct Series {
     pub id: u64,
     // Zero-based, dense among histograms only. Unused for scalar series.
     pub histogram_index: Option<usize>,
-    name: String,
-    labels: BTreeMap<String, String>,
+    name: Arc<str>,
+    labels: Labels,
     description: Arc<RwLock<Description>>,
     pub scalar: Scalar,
 }
@@ -238,11 +239,11 @@ struct Binding {
 }
 
 impl Binding {
-    fn new(name: String, labels: BTreeMap<String, String>, scalar: Scalar) -> Self {
+    fn new(name: impl Into<Arc<str>>, labels: Labels, scalar: Scalar) -> Self {
         Self {
             identity: Identity {
                 distribution: scalar.kind() == MetricKind::Histogram,
-                name,
+                name: name.into(),
                 labels,
             },
             scalar,
@@ -287,7 +288,7 @@ impl SummaryRecorder {
             add(&self.shared.diagnostics.closing_rejections, 1);
             return;
         }
-        let key = (kind, name.to_owned());
+        let key = (kind, Arc::<str>::from(name));
         if let Some(existing) = registry.descriptions.get(&key).cloned() {
             let mut desc = existing.write();
             if desc.unit.is_some() && unit.is_some() && desc.unit != unit {
@@ -399,7 +400,7 @@ impl SummaryRecorder {
         self.registration(|| {
             self.check_name(key.name())?;
             let labels = self.labels(key.labels().map(|label| (label.key(), label.value())))?;
-            let [series] = self.bind([Binding::new(key.name().to_owned(), labels, scalar)])?;
+            let [series] = self.bind([Binding::new(key.name(), labels, scalar)])?;
             Ok(series)
         })
         .ok()
@@ -441,7 +442,7 @@ impl SummaryRecorder {
     fn labels<'a>(
         &self,
         input: impl IntoIterator<Item = (&'a str, &'a str)>,
-    ) -> Result<BTreeMap<String, String>, RegistrationError> {
+    ) -> Result<Labels, RegistrationError> {
         let limits = &self.shared.config.validation;
         let mut labels = BTreeMap::new();
         for (name, value) in input {
@@ -454,7 +455,17 @@ impl SummaryRecorder {
                 return Err(RegistrationError::InvalidMetric);
             }
         }
-        effective_labels(&self.shared.source, &labels, limits)
+        if labels.is_empty() {
+            return Ok(self.shared.default_labels.clone());
+        }
+        // Complete the owned map in place, then share one compact set across
+        // all instruments in the binding and all their future snapshots.
+        for (key, value) in self.shared.default_labels.iter() {
+            if !labels.contains_key(key) {
+                labels.insert(key.clone(), value.clone());
+            }
+        }
+        effective_labels(&self.shared.source, &labels.into(), limits)
             .map_err(|_| RegistrationError::InvalidMetric)
     }
 

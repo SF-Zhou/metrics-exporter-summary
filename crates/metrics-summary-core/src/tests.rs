@@ -1,7 +1,7 @@
 use super::*;
 
-fn batch() -> Batch {
-    Batch {
+fn batch() -> BatchData {
+    BatchData {
         model_version: MODEL_VERSION,
         id: BatchId {
             source_session_id: Uuid::new_v4(),
@@ -18,7 +18,7 @@ fn batch() -> Batch {
         rows: vec![Row {
             metric_id: 1,
             name: "latency".into(),
-            labels: BTreeMap::new(),
+            labels: Labels::default(),
             unit: Some("seconds".into()),
             value: MetricValue::HistogramSummary {
                 count: 2,
@@ -63,10 +63,7 @@ fn validates_identity_and_mandatory_hostname() {
             3 => invalid.rows[0].metric_id = 0,
             4 => invalid.model_version += 1,
             5 => invalid.rows.push(invalid.rows[0].clone()),
-            6 => invalid.rows[0]
-                .labels
-                .insert("".into(), "value".into())
-                .map_or((), |_| ()),
+            6 => invalid.rows[0].labels = [("".into(), "value".into())].into(),
             _ => unreachable!(),
         }
         assert!(
@@ -192,7 +189,7 @@ fn checks_every_variable_length_limit() {
         .source
         .attributes
         .insert("region".into(), "test-east".into());
-    value.rows[0].labels.insert("tag".into(), "POST".into());
+    value.rows[0].labels = value.rows[0].labels.with("tag".into(), "POST".into());
     let defaults = ValidationLimits::default();
     let limits = [
         ValidationLimits {
@@ -253,7 +250,7 @@ fn serde_preserves_u64_edges_and_hostname() {
     };
     let encoded = serde_json::to_vec(&value).unwrap();
     let decoded: Batch = serde_json::from_slice(&encoded).unwrap();
-    assert_eq!(decoded, value);
+    assert_eq!(*decoded, value);
     decoded.validate(&ValidationLimits::default()).unwrap();
 }
 
@@ -269,7 +266,10 @@ fn counter_delta_accepts_zero_and_preserves_its_interval_value_in_json() {
             json["rows"][0]["value"],
             serde_json::json!({"CounterDelta": {"delta_value": delta_value}})
         );
-        assert_eq!(serde_json::from_value::<Batch>(json).unwrap(), value);
+        assert_eq!(
+            serde_json::from_value::<Batch>(json).unwrap().into_data(),
+            value
+        );
     }
 }
 
@@ -306,7 +306,9 @@ fn serialized_time_fields_are_required_even_when_zero() {
     value.duration_ns = 0;
     let encoded = serde_json::to_value(&value).unwrap();
     assert_eq!(
-        serde_json::from_value::<Batch>(encoded.clone()).unwrap(),
+        serde_json::from_value::<Batch>(encoded.clone())
+            .unwrap()
+            .into_data(),
         value
     );
     for field in ["timestamp", "duration_ns"] {
@@ -338,15 +340,15 @@ fn discovers_real_hostname_and_classifies_write_errors() {
 fn effective_labels_preserve_arbitrary_keys_and_only_fill_host_and_instance() {
     let source = batch().source;
     let limits = ValidationLimits::default();
-    let defaults = effective_labels(&source, &BTreeMap::new(), &limits).unwrap();
+    let defaults = effective_labels(&source, &Labels::default(), &limits).unwrap();
     assert_eq!(
         defaults,
-        BTreeMap::from([
+        Labels::from([
             ("host".into(), "node-1".into()),
             ("instance".into(), "worker-1".into()),
         ])
     );
-    let labels = BTreeMap::from([
+    let labels = Labels::from([
         ("host".into(), "override-host".into()),
         ("instance".into(), "override-instance".into()),
         ("hostname".into(), "independent-hostname".into()),
@@ -372,7 +374,7 @@ fn arbitrary_labels_still_obey_key_value_and_effective_count_limits() {
     let source = batch().source;
     let limits = ValidationLimits::default();
     for name in ["", " ", "bad\nkey", "bad\tkey", "bad\0key", "bad\u{7f}key"] {
-        let labels = BTreeMap::from([(name.into(), "value".into())]);
+        let labels = Labels::from([(name.into(), "value".into())]);
         assert!(
             effective_labels(&source, &labels, &limits).is_err(),
             "{name:?}"
@@ -382,10 +384,10 @@ fn arbitrary_labels_still_obey_key_value_and_effective_count_limits() {
         assert!(row.validate(&limits).is_err(), "{name:?}");
     }
     for host in ["", " \t", "bad\0host"] {
-        let labels = BTreeMap::from([("host".into(), host.into())]);
+        let labels = Labels::from([("host".into(), host.into())]);
         assert!(effective_labels(&source, &labels, &limits).is_err());
     }
-    let labels = BTreeMap::from([("route".into(), "/".into())]);
+    let labels = Labels::from([("route".into(), "/".into())]);
     let two_labels = ValidationLimits {
         max_labels: 2,
         ..limits.clone()
@@ -394,7 +396,7 @@ fn arbitrary_labels_still_obey_key_value_and_effective_count_limits() {
     let mut value = batch();
     value.rows[0].labels = labels;
     assert!(value.validate(&two_labels).is_err());
-    effective_labels(&source, &BTreeMap::new(), &two_labels).unwrap();
+    effective_labels(&source, &Labels::default(), &two_labels).unwrap();
     for restricted in [
         ValidationLimits {
             max_label_key_bytes: 7,
@@ -410,7 +412,7 @@ fn arbitrary_labels_still_obey_key_value_and_effective_count_limits() {
         },
     ] {
         assert!(
-            effective_labels(&source, &BTreeMap::new(), &restricted).is_err(),
+            effective_labels(&source, &Labels::default(), &restricted).is_err(),
             "inherited labels must satisfy count, key and value limits"
         );
         assert!(batch().validate(&restricted).is_err());
@@ -467,11 +469,11 @@ fn semantic_duplicates_use_storage_family_name_and_effective_labels_instead_of_m
         .unwrap_err()
         .message
         .contains("effective labels"));
-    value.rows[1].labels.insert("tag".into(), "distinct".into());
+    value.rows[1].labels = value.rows[1].labels.with("tag".into(), "distinct".into());
     value.validate(&limits).unwrap();
-    value.rows[1].labels.insert("tag".into(), "".into());
+    value.rows[1].labels = value.rows[1].labels.with("tag".into(), "".into());
     value.validate(&limits).unwrap(); // Missing and explicitly empty custom labels differ.
-    value.rows[1].labels.remove("tag");
+    value.rows[1].labels = effective_labels(&value.source, &Labels::default(), &limits).unwrap();
     value.rows[1].name = "other".into();
     value.validate(&limits).unwrap();
     value.rows[1].name = value.rows[0].name.clone();
@@ -483,9 +485,9 @@ fn semantic_duplicates_use_storage_family_name_and_effective_labels_instead_of_m
         value.validate(&limits).is_err(),
         "unit is not part of storage identity"
     );
-    value.rows[1]
+    value.rows[1].labels = value.rows[1]
         .labels
-        .insert("host".into(), "different-host".into());
+        .with("host".into(), "different-host".into());
     value.validate(&limits).unwrap();
 }
 
@@ -502,11 +504,78 @@ fn counters_and_gauges_cannot_share_scalar_storage_identity() {
         .unwrap_err()
         .message
         .contains("scalar"));
-    value.rows[1]
-        .labels
-        .insert("tag".into(), "different".into());
+    value.rows[1].labels = value.rows[1].labels.with("tag".into(), "different".into());
     value.validate(&ValidationLimits::default()).unwrap();
-    value.rows[1].labels.clear();
+    value.rows[1].labels = Labels::default();
     value.rows[1].name = "different".into();
     value.validate(&ValidationLimits::default()).unwrap();
+}
+
+#[test]
+fn only_identical_limits_reuse_a_verified_batch() {
+    let defaults = ValidationLimits::default();
+    let mut draft = batch();
+    draft.rows.reserve(100);
+    let bytes = draft.estimated_bytes();
+    let value = Batch::from(draft);
+    let strict = ValidationLimits {
+        max_name_bytes: 1,
+        ..defaults.clone()
+    };
+    assert!(value.validate(&strict).is_err());
+    assert!(value.checked.get().is_none());
+    value.validate(&defaults).unwrap();
+    assert_eq!(value.checked.get().unwrap().bytes, bytes);
+    assert_eq!(value.estimated_bytes(), bytes);
+    assert!(value.validate(&strict).is_err());
+    assert!(value
+        .validate(&ValidationLimits {
+            max_batch_bytes: bytes - 1,
+            ..defaults.clone()
+        })
+        .is_err());
+    value.validate(&defaults).unwrap();
+
+    let copy = value.clone();
+    assert_eq!(copy, value);
+    assert!(copy.checked.get().is_none());
+    assert_eq!(copy.estimated_bytes(), copy.data.estimated_bytes());
+    let mut data = copy.into_data();
+    data.id.sequence = 0;
+    assert!(Batch::from(data).validate(&defaults).is_err());
+
+    let mut json = serde_json::to_value(&value).unwrap();
+    assert!(json.get("checked").is_none());
+    json["checked"] = serde_json::json!({"limits": defaults, "bytes": 0});
+    json["rows"][0]["name"] = serde_json::json!("");
+    let untrusted: Batch = serde_json::from_value(json).unwrap();
+    assert!(untrusted.checked.get().is_none());
+    assert!(untrusted.validate(&defaults).is_err());
+}
+
+#[test]
+fn shared_labels_preserve_key_order_and_charge_all_retained_capacity() {
+    let mut data = batch();
+    let mut padded = String::from("a");
+    padded.reserve(8_192);
+    data.rows[0].labels = [
+        ("z".into(), "last".into()),
+        ("a".into(), padded),
+        ("i".into(), "middle".into()),
+    ]
+    .into();
+    let limits = ValidationLimits::default();
+    let labels = &data.rows[0].labels;
+    assert_eq!(labels.keys().collect::<Vec<_>>(), ["a", "i", "z"]);
+    assert!(data.estimated_bytes() >= 8_192);
+    let explicit = effective_labels(&data.source, labels, &limits).unwrap();
+    assert_eq!(
+        explicit.keys().collect::<Vec<_>>(),
+        ["a", "host", "i", "instance", "z"]
+    );
+    let mut same = data.rows[0].clone();
+    same.metric_id = 2;
+    same.labels = explicit;
+    data.rows.push(same);
+    assert!(Batch::from(data).validate(&limits).is_err());
 }

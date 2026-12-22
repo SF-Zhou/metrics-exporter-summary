@@ -257,14 +257,14 @@ fn collect(runtime: &Runtime, previous_finished: &mut Instant, losses: &mut Loss
     let finished = Instant::now();
     let span_ns = duration_ns(finished.saturating_duration_since(*previous_finished));
     *previous_finished = finished;
-    let batch = Arc::new(Batch {
+    let batch = Arc::new(Batch::from(metrics_summary_core::BatchData {
         model_version: MODEL_VERSION,
         id,
         source: shared.source.clone(),
         timestamp,
         duration_ns: span_ns,
         rows,
-    });
+    }));
     add(&shared.diagnostics.collected_batches, 1);
     if batch.validate(&shared.config.validation).is_err()
         || !runtime.queue.push_batch(shared, batch.clone(), born)

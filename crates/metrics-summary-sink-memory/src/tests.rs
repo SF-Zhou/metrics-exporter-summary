@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, thread, time::Duration};
 use uuid::Uuid;
 
 fn batch(session: Uuid, sequence: u64) -> Arc<Batch> {
-    Arc::new(Batch {
+    Arc::new(Batch::from(metrics_summary_core::BatchData {
         model_version: MODEL_VERSION,
         id: BatchId {
             source_session_id: session,
@@ -21,13 +21,13 @@ fn batch(session: Uuid, sequence: u64) -> Arc<Batch> {
         rows: vec![Row {
             metric_id: 1,
             name: "count".into(),
-            labels: BTreeMap::new(),
+            labels: Default::default(),
             unit: None,
             value: MetricValue::CounterDelta {
                 delta_value: sequence,
             },
         }],
-    })
+    }))
 }
 
 fn deadline() -> Instant {
@@ -135,9 +135,11 @@ fn bytes_evict_whole_snapshots_and_oversize_rejects_atomically() {
     assert_eq!(before.retained_snapshots, 1);
     assert_eq!(before.retained_bytes, bytes);
     assert_eq!(before.evicted_bytes, bytes as u64);
-    let mut large = (*batch(session, 3)).clone();
-    large.rows[0].name.reserve(10_000);
-    let error = sink.write(Arc::new(large), deadline()).unwrap_err();
+    let mut large = (*batch(session, 3)).clone().into_data();
+    large.rows.reserve(10_000);
+    let error = sink
+        .write(Arc::new(Batch::from(large)), deadline())
+        .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Permanent);
     assert_eq!(error.outcome, CommitOutcome::NotCommitted);
     assert_eq!(reader.diagnostics(), before);
@@ -158,16 +160,20 @@ fn retries_are_idempotent_but_conflicts_and_unverifiable_old_ids_are_rejected() 
     sink.write(Arc::new((*first).clone()), deadline()).unwrap();
     assert_eq!(reader.diagnostics().published_snapshots, 1);
     assert_eq!(reader.diagnostics().duplicate_writes, 1);
-    let mut changed = (*first).clone();
+    let mut changed = (*first).clone().into_data();
     changed.rows.clear();
     assert_eq!(
-        sink.write(Arc::new(changed), deadline()).unwrap_err().kind,
+        sink.write(Arc::new(Batch::from(changed)), deadline())
+            .unwrap_err()
+            .kind,
         ErrorKind::Permanent
     );
     assert!(sink.write(batch(Uuid::new_v4(), 2), deadline()).is_err());
-    let mut changed_source = (*batch(session, 2)).clone();
+    let mut changed_source = (*batch(session, 2)).clone().into_data();
     changed_source.source.hostname = "other-host".into();
-    assert!(sink.write(Arc::new(changed_source), deadline()).is_err());
+    assert!(sink
+        .write(Arc::new(Batch::from(changed_source)), deadline())
+        .is_err());
     sink.write(batch(session, 2), deadline()).unwrap();
     assert!(sink.write(first, deadline()).is_err());
     assert_eq!(reader.latest().unwrap().id.sequence, 2);
@@ -181,21 +187,23 @@ fn time_metadata_is_preserved_and_ordering_uses_sequence_despite_clock_rollback(
         .into_iter()
         .enumerate()
     {
-        let mut value = (*batch(session, index as u64 + 1)).clone();
+        let mut value = (*batch(session, index as u64 + 1)).clone().into_data();
         value.timestamp = timestamp;
         value.duration_ns = duration_ns;
-        let published = Arc::new(value);
+        let published = Arc::new(Batch::from(value));
         sink.write(published.clone(), deadline()).unwrap();
         assert_eq!(reader.latest().unwrap(), published);
         // A retained ID is only idempotent if the time metadata also matches.
         for change_timestamp in [true, false] {
-            let mut conflict = (*published).clone();
+            let mut conflict = (*published).clone().into_data();
             if change_timestamp {
                 conflict.timestamp = timestamp.wrapping_add(1);
             } else {
                 conflict.duration_ns = duration_ns.wrapping_add(1);
             }
-            let error = sink.write(Arc::new(conflict), deadline()).unwrap_err();
+            let error = sink
+                .write(Arc::new(Batch::from(conflict)), deadline())
+                .unwrap_err();
             assert_eq!(error.kind, ErrorKind::Permanent);
             assert_eq!(error.outcome, CommitOutcome::NotCommitted);
             assert_eq!(reader.latest().unwrap(), published);
@@ -218,9 +226,10 @@ fn empty_rounds_are_retained_and_reader_survives_writer() {
         sink.completion_boundary(),
         CompletionBoundary::LocalPublished
     );
-    let mut empty = (*batch(Uuid::new_v4(), 1)).clone();
+    let mut empty = (*batch(Uuid::new_v4(), 1)).clone().into_data();
     empty.rows.clear();
-    sink.write(Arc::new(empty), deadline()).unwrap();
+    sink.write(Arc::new(Batch::from(empty)), deadline())
+        .unwrap();
     sink.flush(deadline()).unwrap();
     let clone = reader.clone();
     drop(sink);
@@ -233,9 +242,11 @@ fn empty_rounds_are_retained_and_reader_survives_writer() {
 #[test]
 fn invalid_first_publication_does_not_bind_source() {
     let (mut sink, reader) = MemorySink::new(Retention::default()).unwrap();
-    let mut invalid = (*batch(Uuid::new_v4(), 1)).clone();
+    let mut invalid = (*batch(Uuid::new_v4(), 1)).clone().into_data();
     invalid.source.hostname.clear();
-    assert!(sink.write(Arc::new(invalid), deadline()).is_err());
+    assert!(sink
+        .write(Arc::new(Batch::from(invalid)), deadline())
+        .is_err());
     let valid = batch(Uuid::new_v4(), 1);
     sink.write(valid.clone(), deadline()).unwrap();
     assert_eq!(reader.latest().unwrap().id, valid.id);
@@ -349,19 +360,20 @@ fn concurrent_readers_only_observe_whole_ordered_batches() {
     thread::scope(|scope| {
         scope.spawn(|| {
             for sequence in 1..=1000 {
-                let mut value = (*batch(session, sequence)).clone();
+                let mut value = (*batch(session, sequence)).clone().into_data();
                 value.rows = (1..=16)
                     .map(|metric_id| Row {
                         metric_id,
-                        name: format!("metric.{metric_id}"),
-                        labels: BTreeMap::new(),
+                        name: format!("metric.{metric_id}").into(),
+                        labels: Default::default(),
                         unit: None,
                         value: MetricValue::CounterDelta {
                             delta_value: sequence,
                         },
                     })
                     .collect();
-                sink.write(Arc::new(value), deadline()).unwrap();
+                sink.write(Arc::new(Batch::from(value)), deadline())
+                    .unwrap();
             }
         });
         for _ in 0..1000 {
@@ -408,26 +420,26 @@ fn invalid_resource_limits_fail_at_construction() {
 
 #[test]
 fn arbitrary_labels_are_preserved_without_schema_configuration() {
-    let mut value = (*batch(Uuid::new_v4(), 1)).clone();
+    let mut value = (*batch(Uuid::new_v4(), 1)).clone().into_data();
     for (key, label) in [
         ("region", "east"),
         ("区域", "东区"),
         ("route/path", "/"),
         ("metricName", "label-value"),
     ] {
-        value.rows[0].labels.insert(key.into(), label.into());
+        value.rows[0].labels = value.rows[0].labels.with(key.into(), label.into());
     }
-    let value = Arc::new(value);
+    let value = Arc::new(Batch::from(value));
     let (mut sink, reader) = MemorySink::new(Retention::default()).unwrap();
     sink.write(value.clone(), deadline()).unwrap();
     assert_eq!(reader.latest().unwrap(), value);
-    let mut invalid = (*value).clone();
+    let mut invalid = (*value).clone().into_data();
     invalid.id.sequence += 1;
-    invalid.rows[0]
+    invalid.rows[0].labels = invalid.rows[0]
         .labels
-        .insert("bad\nkey".into(), "value".into());
+        .with("bad\nkey".into(), "value".into());
     assert_eq!(
-        sink.write(Arc::new(invalid), deadline())
+        sink.write(Arc::new(Batch::from(invalid)), deadline())
             .unwrap_err()
             .outcome,
         CommitOutcome::NotCommitted
@@ -440,9 +452,9 @@ fn counter_intervals_remain_independent_in_history_including_zero_and_retries() 
     let session = Uuid::new_v4();
     let (mut sink, reader) = MemorySink::new(Retention::default()).unwrap();
     for (index, delta_value) in [5, 0, 3].into_iter().enumerate() {
-        let mut value = (*batch(session, index as u64 + 1)).clone();
+        let mut value = (*batch(session, index as u64 + 1)).clone().into_data();
         value.rows[0].value = MetricValue::CounterDelta { delta_value };
-        let value = Arc::new(value);
+        let value = Arc::new(Batch::from(value));
         sink.write(value.clone(), deadline()).unwrap();
         sink.write(value, deadline()).unwrap();
         assert_eq!(
@@ -475,7 +487,7 @@ fn complete_distribution_and_signed_gauge_snapshots_survive_publication() {
         .into_iter()
         .enumerate()
     {
-        let mut value = (*batch(session, index as u64 + 1)).clone();
+        let mut value = (*batch(session, index as u64 + 1)).clone().into_data();
         value.rows[0].value = MetricValue::GaugeSnapshot { current_value };
         let mut distribution = value.rows[0].clone();
         distribution.metric_id = 2;
@@ -490,7 +502,7 @@ fn complete_distribution_and_signed_gauge_snapshots_survive_publication() {
             max: 2.0,
         };
         value.rows.push(distribution);
-        let value = Arc::new(value);
+        let value = Arc::new(Batch::from(value));
         sink.write(value.clone(), deadline()).unwrap();
         assert_eq!(reader.latest().unwrap(), value);
     }

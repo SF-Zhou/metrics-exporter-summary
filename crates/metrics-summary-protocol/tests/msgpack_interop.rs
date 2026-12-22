@@ -13,7 +13,7 @@ const ACK: &[u8] = include_bytes!("fixtures/ack.msgpack");
 
 fn batch() -> Batch {
     let smallest = f64::from_bits(1);
-    Batch {
+    Batch::from(metrics_summary_core::BatchData {
         model_version: MODEL_VERSION,
         id: BatchId {
             source_session_id: Uuid::from_bytes([
@@ -33,11 +33,12 @@ fn batch() -> Batch {
             Row {
                 metric_id: u64::MAX,
                 name: "latency".into(),
-                labels: BTreeMap::from([
+                labels: [
                     ("http.method".into(), "GET".into()),
                     ("route".into(), "/read".into()),
                     ("区域".into(), "华东".into()),
-                ]),
+                ]
+                .into(),
                 unit: Some("seconds".into()),
                 value: MetricValue::HistogramSummary {
                     count: 3,
@@ -53,7 +54,7 @@ fn batch() -> Batch {
             Row {
                 metric_id: 2,
                 name: "counter".into(),
-                labels: BTreeMap::new(),
+                labels: Default::default(),
                 unit: None,
                 value: MetricValue::CounterDelta {
                     delta_value: i64::MAX as u64,
@@ -62,7 +63,7 @@ fn batch() -> Batch {
             Row {
                 metric_id: 3,
                 name: "gauge".into(),
-                labels: BTreeMap::new(),
+                labels: Default::default(),
                 unit: None,
                 value: MetricValue::GaugeSnapshot {
                     current_value: i64::MIN,
@@ -71,7 +72,7 @@ fn batch() -> Batch {
             Row {
                 metric_id: 4,
                 name: "smallest".into(),
-                labels: BTreeMap::new(),
+                labels: Default::default(),
                 unit: None,
                 value: MetricValue::HistogramSummary {
                     count: 1,
@@ -85,7 +86,7 @@ fn batch() -> Batch {
                 },
             },
         ],
-    }
+    })
 }
 
 #[test]

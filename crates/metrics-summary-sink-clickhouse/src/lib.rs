@@ -940,7 +940,7 @@ fn scalar_value(value: &MetricValue) -> Result<Option<i64>, WriteError> {
 struct EncodedRow<'a> {
     row: &'a Row,
     timestamp: u32,
-    labels: BTreeMap<String, String>,
+    labels: metrics_summary_core::Labels,
     scalar: Option<i64>,
 }
 
@@ -985,7 +985,7 @@ impl Serialize for EncodedRow<'_> {
         let mut map = serializer.serialize_map(Some(2 + self.labels.len() + value_fields))?;
         map.serialize_entry("TIMESTAMP", &self.timestamp)?;
         map.serialize_entry("metricName", &self.row.name)?;
-        for (name, value) in &self.labels {
+        for (name, value) in self.labels.iter() {
             map.serialize_entry(name, value)?;
         }
         if let Some(value) = self.scalar {

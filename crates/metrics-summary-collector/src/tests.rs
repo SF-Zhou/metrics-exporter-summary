@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::AtomicUsize;
 use uuid::Uuid;
 fn batch(sequence: u64) -> Batch {
-    Batch {
+    Batch::from(metrics_summary_core::BatchData {
         model_version: 1,
         id: BatchId {
             source_session_id: Uuid::new_v4(),
@@ -23,13 +23,13 @@ fn batch(sequence: u64) -> Batch {
         rows: vec![Row {
             metric_id: 1,
             name: "requests".into(),
-            labels: BTreeMap::new(),
+            labels: Default::default(),
             unit: None,
             value: MetricValue::CounterDelta {
                 delta_value: i64::MAX as u64,
             },
         }],
-    }
+    })
 }
 fn config() -> CollectorConfig {
     CollectorConfig {
@@ -174,16 +174,16 @@ async fn bounded_admission_identity_conflicts_and_stronger_duplicate_ack() {
             .status,
         Status::Overloaded as i32
     );
-    let mut changed_hostname = b.clone();
+    let mut changed_hostname = b.clone().into_data();
     changed_hostname.source.hostname = "changed".into();
-    let mut changed_timestamp = b.clone();
+    let mut changed_timestamp = b.clone().into_data();
     changed_timestamp.timestamp += 1;
-    let mut changed_duration = b.clone();
+    let mut changed_duration = b.clone().into_data();
     changed_duration.duration_ns += 1;
     for conflict in [changed_hostname, changed_timestamp, changed_duration] {
         assert_eq!(
             collector
-                .submit(conflict, AckPolicy::Enqueued, deadline())
+                .submit(conflict.into(), AckPolicy::Enqueued, deadline())
                 .await
                 .status,
             Status::Invalid as i32
@@ -228,15 +228,17 @@ async fn unsupported_policy_and_oversize_rejected_before_ownership_transfer() {
 
 #[tokio::test]
 async fn arbitrary_labels_are_preserved_without_configuration() {
-    let mut batch = batch(1);
+    let mut batch = batch(1).into_data();
     let mut custom = batch.rows[0].clone();
     custom.metric_id = 2;
-    custom.labels.extend([
+    custom.labels = [
         ("route".into(), "/health".into()),
         ("http.method".into(), "GET".into()),
         ("区域".into(), "华东".into()),
-    ]);
+    ]
+    .into();
     batch.rows.push(custom);
+    let batch = Batch::from(batch);
     let record = Arc::new(Record::default());
     let collector = setup(config(), record.clone());
     assert_eq!(
@@ -259,14 +261,14 @@ async fn invalid_labels_reject_whole_batch_before_ownership_transfer() {
         "route\n".into(),
         "x".repeat(collector.config().validation.max_label_key_bytes + 1),
     ] {
-        let mut invalid = batch(1);
+        let mut invalid = batch(1).into_data();
         let mut row = invalid.rows[0].clone();
         row.metric_id = 2;
-        row.labels.insert(key, "/health".into());
+        row.labels = row.labels.with(key, "/health".into());
         invalid.rows.push(row);
         assert_eq!(
             collector
-                .submit(invalid, AckPolicy::Enqueued, deadline())
+                .submit(invalid.into(), AckPolicy::Enqueued, deadline())
                 .await
                 .status,
             Status::Invalid as i32
@@ -289,18 +291,18 @@ fn validation_limits_must_match_storage() {
 async fn storage_scalar_and_timestamp_limits_reject_before_admission() {
     let record = Arc::new(Record::default());
     let collector = setup(config(), record.clone());
-    let mut overflow = batch(1);
+    let mut overflow = batch(1).into_data();
     overflow.rows[0].value = MetricValue::CounterDelta {
         delta_value: i64::MAX as u64 + 1,
     };
-    let mut before_epoch = batch(2);
+    let mut before_epoch = batch(2).into_data();
     before_epoch.timestamp = -1;
-    let mut after_datetime = batch(3);
+    let mut after_datetime = batch(3).into_data();
     after_datetime.timestamp = (i64::from(u32::MAX) + 1) * 1_000_000_000;
     for invalid in [overflow, before_epoch, after_datetime] {
         assert_eq!(
             collector
-                .submit(invalid, AckPolicy::Enqueued, deadline())
+                .submit(invalid.into(), AckPolicy::Enqueued, deadline())
                 .await
                 .status,
             Status::Invalid as i32
@@ -479,10 +481,11 @@ async fn http_wildcard_bind_auth_limits_roundtrip_and_hostname() {
         let ack = metrics_summary_protocol::decode_ack(&bytes).unwrap();
         assert_eq!(ack.status, Status::Invalid as i32);
     }
-    let mut invalid = batch(9);
-    invalid.rows[0]
+    let mut invalid = batch(9).into_data();
+    invalid.rows[0].labels = invalid.rows[0]
         .labels
-        .insert("route\n".into(), "/health".into());
+        .with("route\n".into(), "/health".into());
+    let invalid = Batch::from(invalid);
     let invalid = metrics_summary_protocol::encode_wire_request(
         &metrics_summary_protocol::request(&invalid, AckPolicy::Enqueued),
     )
@@ -500,14 +503,16 @@ async fn http_wildcard_bind_auth_limits_roundtrip_and_hostname() {
         400
     );
     assert_eq!(collector.diagnostics().accepted_batches, 0);
-    let mut b = batch(1);
+    let mut b = batch(1).into_data();
     // An instantaneous collection window is valid and must survive MessagePack.
     b.duration_ns = 0;
-    b.rows[0].labels.extend([
+    b.rows[0].labels = [
         ("route".into(), "/health".into()),
         ("http.method".into(), "GET".into()),
         ("区域".into(), "华东".into()),
-    ]);
+    ]
+    .into();
+    let b = Batch::from(b);
     let expect = b.clone();
     tokio::task::spawn_blocking(move || {
         let mut cfg = RemoteConfig::new(Endpoint::Http(url));
@@ -587,14 +592,16 @@ async fn tcp_wildcard_bind_half_frame_reconnect_auth_and_large_values_roundtrip(
     }
     assert_eq!(collector.diagnostics().accepted_batches, 0);
     drop(socket);
-    let mut b = batch(1);
+    let mut b = batch(1).into_data();
     // Exercise exact unsigned duration transport beyond the signed/Float64 ranges.
     b.duration_ns = u64::MAX;
-    b.rows[0].labels.extend([
+    b.rows[0].labels = [
         ("route".into(), "/health".into()),
         ("http.method".into(), "GET".into()),
         ("区域".into(), "华东".into()),
-    ]);
+    ]
+    .into();
+    let b = Batch::from(b);
     let expect = b.clone();
     tokio::task::spawn_blocking(move || {
         let mut cfg = RemoteConfig::new(Endpoint::Tcp(address));
@@ -618,6 +625,7 @@ async fn recorder_near_retained_limit_reaches_collector(use_tcp: bool) {
     use metrics_exporter_summary::{metrics, Builder, Config};
     use metrics_summary_sink_remote::{Endpoint, RemoteConfig, RemoteSink};
 
+    const ROWS: usize = 10_000;
     let record = Arc::new(Record::default());
     let collector = setup(config(), record.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -673,7 +681,8 @@ async fn recorder_near_retained_limit_reaches_collector(use_tcp: bool) {
         .build(RemoteSink::new(remote).unwrap())
         .unwrap();
         metrics::with_local_recorder(&recorder, || {
-            for index in 0..2300 {
+            // Exercise both the row ceiling and >90% of the default byte budget.
+            for index in 0..ROWS {
                 metrics::counter!(
                     format!("metric{index}"),
                     "host" => "h",
@@ -681,7 +690,7 @@ async fn recorder_near_retained_limit_reaches_collector(use_tcp: bool) {
                     "pod" => "",
                     "tag" => "",
                     "thread" => "",
-                    "uid" => "",
+                    "uid" => "u".repeat(438),
                     "statusCode" => "",
                     "mount_name" => "",
                     "io" => ""
@@ -689,7 +698,7 @@ async fn recorder_near_retained_limit_reaches_collector(use_tcp: bool) {
                 .increment(1);
             }
         });
-        assert_eq!(control.diagnostics().registered_series, 2300);
+        assert_eq!(control.diagnostics().registered_series, ROWS as u64);
         assert_eq!(control.diagnostics().registrations_rejected, 0);
         let report = control.shutdown(Duration::from_secs(10)).unwrap();
         assert!(
@@ -707,7 +716,7 @@ async fn recorder_near_retained_limit_reaches_collector(use_tcp: bool) {
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].len(), 1);
         let received = &groups[0][0];
-        assert_eq!(received.rows.len(), 2300);
+        assert_eq!(received.rows.len(), ROWS);
         let limit = metrics_summary_core::ValidationLimits::default().max_batch_bytes;
         assert!(received.estimated_bytes() <= limit);
         assert!(received.estimated_bytes() >= limit * 9 / 10);

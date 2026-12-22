@@ -496,7 +496,7 @@ fn record_many_invalid_values_and_arithmetic_overflow_preserve_valid_state() {
     let repeated = batch
         .rows
         .iter()
-        .find(|row| row.name == "repeated")
+        .find(|row| row.name.as_ref() == "repeated")
         .unwrap();
     assert!(matches!(
         repeated.value,
@@ -510,7 +510,7 @@ fn record_many_invalid_values_and_arithmetic_overflow_preserve_valid_state() {
     let overflow = batch
         .rows
         .iter()
-        .find(|row| row.name == "overflow")
+        .find(|row| row.name.as_ref() == "overflow")
         .unwrap();
     assert!(
         matches!(overflow.value, MetricValue::HistogramSummary { count: 1, sum, max, .. } if sum == f64::MAX && max == f64::MAX)
@@ -564,7 +564,7 @@ fn counter_absolute_and_gauge_updates_are_linearized_and_fit_int64() {
         &batch
             .rows
             .iter()
-            .find(|row| row.name == name)
+            .find(|row| row.name.as_ref() == name)
             .unwrap()
             .value
     };
@@ -590,7 +590,10 @@ fn counter_absolute_and_gauge_updates_are_linearized_and_fit_int64() {
             delta_value: i64::MAX as u64
         }
     );
-    assert!(!batch.rows.iter().any(|row| row.name == "uninitialized"));
+    assert!(!batch
+        .rows
+        .iter()
+        .any(|row| row.name.as_ref() == "uninitialized"));
     assert_eq!(control.diagnostics().invalid_samples, 3);
     assert_eq!(control.diagnostics().arithmetic_overflows, 2);
     let second = control.flush(WAIT).unwrap();
@@ -615,7 +618,7 @@ fn counter_absolute_and_gauge_updates_are_linearized_and_fit_int64() {
         third
             .rows
             .iter()
-            .find(|r| r.name == "counter_overflow")
+            .find(|r| r.name.as_ref() == "counter_overflow")
             .unwrap()
             .value,
         MetricValue::CounterDelta {
@@ -626,7 +629,7 @@ fn counter_absolute_and_gauge_updates_are_linearized_and_fit_int64() {
         third
             .rows
             .iter()
-            .find(|r| r.name == "counter")
+            .find(|r| r.name.as_ref() == "counter")
             .unwrap()
             .value,
         MetricValue::CounterDelta {
@@ -648,7 +651,7 @@ fn counter_absolute_and_gauge_updates_are_linearized_and_fit_int64() {
         final_batch
             .rows
             .iter()
-            .find(|r| r.name == "counter_overflow")
+            .find(|r| r.name.as_ref() == "counter_overflow")
             .unwrap()
             .value,
         MetricValue::CounterDelta { delta_value: 1 }
@@ -657,7 +660,7 @@ fn counter_absolute_and_gauge_updates_are_linearized_and_fit_int64() {
         final_batch
             .rows
             .iter()
-            .find(|r| r.name == "overflow")
+            .find(|r| r.name.as_ref() == "overflow")
             .unwrap()
             .value,
         MetricValue::GaugeSnapshot {
@@ -684,7 +687,7 @@ fn counter_and_histogram_windows_clear_but_absolute_baselines_and_gauges_persist
             batch
                 .rows
                 .iter()
-                .find(|row| row.name == "requests")
+                .find(|row| row.name.as_ref() == "requests")
                 .unwrap()
                 .value,
             MetricValue::CounterDelta { delta_value: delta }
@@ -693,7 +696,7 @@ fn counter_and_histogram_windows_clear_but_absolute_baselines_and_gauges_persist
             batch
                 .rows
                 .iter()
-                .find(|row| row.name == "active")
+                .find(|row| row.name.as_ref() == "active")
                 .unwrap()
                 .value,
             MetricValue::GaugeSnapshot {
@@ -755,7 +758,7 @@ fn late_description_keeps_first_unit_and_description_only_names_are_bounded() {
         batch
             .rows
             .iter()
-            .find(|row| row.name == "duration")
+            .find(|row| row.name.as_ref() == "duration")
             .unwrap()
             .unit
             .as_deref(),
@@ -833,7 +836,7 @@ fn registration_reserves_complete_rows_including_late_units() {
         hostname: "h".into(),
         attributes: BTreeMap::new(),
     };
-    let empty = Batch {
+    let empty = Batch::from(metrics_summary_core::BatchData {
         model_version: MODEL_VERSION,
         id: BatchId {
             source_session_id: uuid::Uuid::new_v4(),
@@ -843,7 +846,7 @@ fn registration_reserves_complete_rows_including_late_units() {
         timestamp: 0,
         duration_ns: 0,
         rows: vec![],
-    };
+    });
     let labels: Vec<_> = [
         ("host", "h"),
         ("pod", ""),
@@ -926,7 +929,7 @@ fn aggregate_overflow_discards_only_the_invalid_summary_and_accounts_samples() {
     assert_eq!(control.diagnostics().accepted_histogram_samples, 2);
     let batch = reader.get(report.target).unwrap();
     assert_eq!(batch.rows.len(), 1);
-    assert_eq!(batch.rows[0].name, "healthy");
+    assert_eq!(batch.rows[0].name.as_ref(), "healthy");
     control.shutdown(WAIT).unwrap();
 }
 
@@ -1188,7 +1191,11 @@ fn operation_rebinding_cross_thread_completion_and_async_cancellation() {
         assert_eq!(batch.rows.len(), if durations == 0 { 2 } else { 3 });
         for row in &batch.rows {
             assert_eq!(row.labels["tag"], "cached");
-            match row.name.as_str() {
+            assert!(std::ptr::eq(
+                &row.labels["tag"],
+                &batch.rows[0].labels["tag"]
+            ));
+            match row.name.as_ref() {
                 "rpc.read.total" => {
                     assert_eq!(row.unit.as_deref(), Some("count"));
                     assert_eq!(
@@ -1364,9 +1371,34 @@ fn operation_durations_and_facade_histograms_keep_distinct_shards() {
     assert!(report.is_success());
     let batch = reader.get(report.target).unwrap();
     for (name, expected) in [("read.duration", 1), ("latency", 2), ("write.duration", 3)] {
-        let row = batch.rows.iter().find(|row| row.name == name).unwrap();
+        let row = batch
+            .rows
+            .iter()
+            .find(|row| row.name.as_ref() == name)
+            .unwrap();
         assert!(
             matches!(row.value, MetricValue::HistogramSummary { count, .. } if count == expected)
         );
     }
+}
+
+#[test]
+fn windows_share_series_metadata_and_keep_the_original_unit_snapshot() {
+    let (recorder, control, reader) = setup(Config::default());
+    metrics::with_local_recorder(&recorder, || {
+        metrics::gauge!("time", "route" => "status").set(1.0);
+    });
+    let first = reader.get(control.flush(WAIT).unwrap().target).unwrap();
+    metrics::with_local_recorder(&recorder, || {
+        metrics::describe_gauge!("time", metrics::Unit::Seconds, "late unit");
+    });
+    let second = reader.get(control.shutdown(WAIT).unwrap().target).unwrap();
+    let (before, after) = (&first.rows[0], &second.rows[0]);
+    assert!(Arc::ptr_eq(&before.name, &after.name));
+    assert!(std::ptr::eq(
+        &before.labels["route"],
+        &after.labels["route"]
+    ));
+    assert_eq!(before.unit, None);
+    assert_eq!(after.unit.as_deref(), Some("seconds"));
 }

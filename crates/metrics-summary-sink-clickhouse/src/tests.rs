@@ -3,7 +3,7 @@ use metrics_summary_core::{BatchId, Source, MODEL_VERSION};
 use std::{net::TcpListener, sync::mpsc, thread};
 
 fn batch() -> Arc<Batch> {
-    Arc::new(Batch {
+    Arc::new(Batch::from(metrics_summary_core::BatchData {
         model_version: MODEL_VERSION,
         id: BatchId {
             source_session_id: Uuid::new_v4(),
@@ -21,7 +21,7 @@ fn batch() -> Arc<Batch> {
             Row {
                 metric_id: 1,
                 name: "latency".into(),
-                labels: BTreeMap::new(),
+                labels: Default::default(),
                 unit: Some("seconds".into()),
                 value: MetricValue::HistogramSummary {
                     count: 3,
@@ -37,7 +37,7 @@ fn batch() -> Arc<Batch> {
             Row {
                 metric_id: 2,
                 name: "requests".into(),
-                labels: BTreeMap::from([("tag".into(), "a\"b\nc".into())]),
+                labels: [("tag".into(), "a\"b\nc".into())].into(),
                 unit: None,
                 value: MetricValue::CounterDelta {
                     delta_value: i64::MAX as u64,
@@ -46,12 +46,12 @@ fn batch() -> Arc<Batch> {
             Row {
                 metric_id: 3,
                 name: "queue".into(),
-                labels: BTreeMap::new(),
+                labels: Default::default(),
                 unit: None,
                 value: MetricValue::GaugeSnapshot { current_value: -1 },
             },
         ],
-    })
+    }))
 }
 
 struct Reply {
@@ -208,12 +208,14 @@ fn schema(extra: &[(&str, &str, &str)]) -> String {
 
 #[test]
 fn encoding_preflight_counts_escaped_flat_labels_and_enforces_limits() {
-    let mut batch = (*batch()).clone();
+    let mut batch = (*batch()).clone().into_data();
     let limits = ValidationLimits::default();
-    batch.rows[0].labels = BTreeMap::from([
+    batch.rows[0].labels = [
         ("tag".into(), "backslash\\\n\u{0001}中文".into()),
         ("region".into(), "quote\"".into()),
-    ]);
+    ]
+    .into();
+    let batch = Batch::from(batch);
     batch.validate(&limits).unwrap();
     let timestamp = timestamp(batch.timestamp).unwrap();
     let mut body = Vec::new();
@@ -242,13 +244,15 @@ fn encoding_preflight_counts_escaped_flat_labels_and_enforces_limits() {
     // Control characters expand to six JSON bytes each. Charge the actual flat
     // label encoding, even when the validated source batch is under its limit.
     let gauge = batch.rows[2].clone();
+    let mut batch = batch.into_data();
     batch.rows = (1..=1000)
         .map(|id| Row {
             metric_id: id,
-            labels: BTreeMap::from([("tag".into(), format!("{id}{}", "\u{0001}".repeat(1000)))]),
+            labels: [("tag".into(), format!("{id}{}", "\u{0001}".repeat(1000)))].into(),
             ..gauge.clone()
         })
         .collect();
+    let batch = Batch::from(batch);
     batch.validate(&limits).unwrap();
     assert!(encoded_batch_bytes_with_limits(&batch, &limits, 4 * 1024 * 1024, deadline()).is_err());
     assert!(encoded_batch_bytes(&batch, &limits).unwrap() > 4 * 1024 * 1024);
@@ -394,20 +398,23 @@ fn arbitrary_labels_are_preserved_per_table_and_per_row_without_configuration() 
     ]);
     let mut writer = writer(endpoint);
     writer.schema_checked = false;
-    let mut batch = (*batch()).clone();
-    batch.rows[0].labels = BTreeMap::from([
+    let mut batch = (*batch()).clone().into_data();
+    batch.rows[0].labels = [
         ("host".into(), "explicit-host".into()),
         ("method".into(), "GET".into()),
         ("val".into(), "distribution label".into()),
         (quoted_label.into(), "value\"\\\n".into()),
-    ]);
-    batch.rows[1].labels = BTreeMap::from([
+    ]
+    .into();
+    batch.rows[1].labels = [
         ("instance".into(), "explicit-instance".into()),
         ("region.name".into(), "cn-a".into()),
         ("count".into(), "scalar label".into()),
         ("type".into(), "counter".into()),
-    ]);
-    batch.rows[2].labels = BTreeMap::from([("application".into(), "label-app".into())]);
+    ]
+    .into();
+    batch.rows[2].labels = [("application".into(), "label-app".into())].into();
+    let batch = Batch::from(batch);
     batch.validate(&ValidationLimits::default()).unwrap();
     let encoded_bytes = encoded_batch_bytes(&batch, &ValidationLimits::default()).unwrap();
     writer.write_group(&[Arc::new(batch)], deadline()).unwrap();
@@ -465,11 +472,11 @@ fn later_label_refreshes_missing_metadata_once_and_then_uses_the_cache() {
     let mut writer = writer(endpoint);
     writer.schema_checked = false;
     writer.write_group(&[batch()], deadline()).unwrap();
-    let mut next = (*batch()).clone();
-    next.rows[0]
+    let mut next = (*batch()).clone().into_data();
+    next.rows[0].labels = next.rows[0]
         .labels
-        .insert("new.route".into(), "/ready".into());
-    let next = Arc::new(next);
+        .with("new.route".into(), "/ready".into());
+    let next = Arc::new(Batch::from(next));
     for _ in 0..2 {
         writer
             .write_group(std::slice::from_ref(&next), deadline())
@@ -499,8 +506,9 @@ fn missing_or_non_string_label_columns_reject_both_tables_before_insertion() {
     ] {
         let (endpoint, rx, server) = mock(vec![Reply::error(200, &schema(&extra))]);
         let mut writer = writer(endpoint);
-        let mut batch = (*batch()).clone();
-        batch.rows[0].labels.insert("region".into(), "cn-a".into());
+        let mut batch = (*batch()).clone().into_data();
+        batch.rows[0].labels = batch.rows[0].labels.with("region".into(), "cn-a".into());
+        let batch = Batch::from(batch);
         assert!(encoded_batch_bytes(&batch, &ValidationLimits::default()).is_ok());
         let error = writer
             .write_group(&[Arc::new(batch)], deadline())
@@ -528,10 +536,11 @@ fn metric_column_collisions_are_rejected_by_local_preflight_without_io() {
             .into_iter()
             .chain(value_columns.iter().map(|(name, _)| *name))
         {
-            let mut batch = (*batch()).clone();
-            batch.rows[row_index]
+            let mut batch = (*batch()).clone().into_data();
+            batch.rows[row_index].labels = batch.rows[row_index]
                 .labels
-                .insert(name.into(), "conflicting label".into());
+                .with(name.into(), "conflicting label".into());
+            let batch = Batch::from(batch);
             batch.validate(&ValidationLimits::default()).unwrap();
             let error = encoded_batch_bytes(&batch, &ValidationLimits::default()).unwrap_err();
             assert_eq!(error.kind, ErrorKind::Permanent);
@@ -551,11 +560,11 @@ fn metric_column_collisions_are_rejected_by_local_preflight_without_io() {
 fn grouping_preserves_original_seconds_and_retry_body() {
     let (endpoint, rx, server) = mock((0..4).map(|_| Reply::success()).collect());
     let mut writer = writer(endpoint);
-    let mut second = (*batch()).clone();
+    let mut second = (*batch()).clone().into_data();
     second.source.hostname = "host-2".into();
     second.timestamp = i64::from(u32::MAX) * 1_000_000_000 + 999_999_999;
     second.duration_ns = 0;
-    let batches = [batch(), Arc::new(second)];
+    let batches = [batch(), Arc::new(Batch::from(second))];
     writer.write_group(&batches, deadline()).unwrap();
     writer.write_group(&batches, deadline()).unwrap();
     server.join().unwrap();
@@ -680,28 +689,29 @@ fn bounded_preflight_and_expired_deadline_perform_no_io() {
     assert_eq!(error.outcome, CommitOutcome::NotCommitted);
     assert_eq!(error.kind, ErrorKind::Permanent);
     let original = batch();
-    let mut conflict = original.as_ref().clone();
+    let mut conflict = original.as_ref().clone().into_data();
     conflict.source.hostname = "different-host".into();
     let error = writer
-        .write_group(&[original, Arc::new(conflict)], deadline())
+        .write_group(&[original, Arc::new(Batch::from(conflict))], deadline())
         .unwrap_err();
     assert!(error.message.contains("conflicting content"));
     let error = writer.write_group(&[batch()], Instant::now()).unwrap_err();
     assert_eq!(error.kind, ErrorKind::Timeout);
     assert_eq!(error.outcome, CommitOutcome::NotCommitted);
-    let mut invalid_batch = (*batch()).clone();
+    let mut invalid_batch = (*batch()).clone().into_data();
     invalid_batch.rows[1].value = MetricValue::CounterDelta {
         delta_value: u64::MAX,
     };
     assert_eq!(
         writer
-            .write_group(&[Arc::new(invalid_batch)], deadline())
+            .write_group(&[Arc::new(Batch::from(invalid_batch))], deadline())
             .unwrap_err()
             .outcome,
         CommitOutcome::NotCommitted
     );
-    let mut unsupported_time = (*batch()).clone();
+    let mut unsupported_time = (*batch()).clone().into_data();
     unsupported_time.timestamp = -1;
+    let unsupported_time = Batch::from(unsupported_time);
     unsupported_time.validate(&Default::default()).unwrap();
     assert!(
         encoded_batch_bytes(&unsupported_time, &ValidationLimits::default())
@@ -714,9 +724,11 @@ fn bounded_preflight_and_expired_deadline_perform_no_io() {
         .unwrap_err();
     assert!(error.message.contains("timestamp"));
     assert_eq!(error.outcome, CommitOutcome::NotCommitted);
-    let mut empty = (*batch()).clone();
+    let mut empty = (*batch()).clone().into_data();
     empty.rows.clear();
-    writer.write_group(&[Arc::new(empty)], deadline()).unwrap();
+    writer
+        .write_group(&[Arc::new(Batch::from(empty))], deadline())
+        .unwrap();
     assert!(writer.client.is_none());
 }
 
