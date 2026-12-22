@@ -412,12 +412,6 @@ impl RemoteSink {
                 )
                 .map_err(io_error)?;
                 stream.set_nodelay(true).map_err(io_error)?;
-                stream
-                    .set_read_timeout(Some(remaining(deadline)?))
-                    .map_err(io_error)?;
-                stream
-                    .set_write_timeout(Some(remaining(deadline)?))
-                    .map_err(io_error)?;
                 write_tcp(&mut stream, metrics_summary_protocol::TCP_MAGIC, deadline)?;
                 let token = self.config.bearer_token.as_deref().unwrap_or("").as_bytes();
                 write_tcp(&mut stream, &(token.len() as u16).to_be_bytes(), deadline)?;
@@ -434,17 +428,8 @@ impl RemoteSink {
                 self.stream = Some(stream);
             }
             let stream = self.stream.as_mut().unwrap();
-            stream
-                .set_write_timeout(Some(remaining(deadline)?))
-                .map_err(io_error)?;
             write_tcp(stream, &(body.len() as u32).to_be_bytes(), deadline)?;
-            stream
-                .set_write_timeout(Some(remaining(deadline)?))
-                .map_err(io_error)?;
             write_tcp(stream, body, deadline)?;
-            stream
-                .set_read_timeout(Some(remaining(deadline)?))
-                .map_err(io_error)?;
             let mut length = [0; 4];
             read_tcp(stream, &mut length, deadline)?;
             let length = u32::from_be_bytes(length) as usize;
@@ -455,9 +440,6 @@ impl RemoteSink {
                     "oversized ACK frame",
                 ));
             }
-            stream
-                .set_read_timeout(Some(remaining(deadline)?))
-                .map_err(io_error)?;
             let mut bytes = vec![0; length];
             read_tcp(stream, &mut bytes, deadline)?;
             Ok(bytes)
