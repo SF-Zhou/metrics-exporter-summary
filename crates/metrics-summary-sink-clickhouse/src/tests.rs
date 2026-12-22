@@ -156,13 +156,9 @@ fn writer(endpoint: String) -> ClickHouseBatchWriter {
     })
     .unwrap();
     writer.schema_checked = true;
-    for line in schema(&[]).lines() {
+    for (columns, line) in writer.schema_columns.iter_mut().zip(schema(&[]).lines()) {
         let table: SchemaTable = serde_json::from_str(line).unwrap();
-        for (name, column_type) in table.columns {
-            writer
-                .schema_columns
-                .insert((table.table.clone(), name), column_type);
-        }
+        columns.extend(table.columns);
     }
     writer.client = Some(
         Client::builder()
@@ -461,10 +457,38 @@ fn arbitrary_labels_are_preserved_per_table_and_per_row_without_configuration() 
 }
 
 #[test]
+fn default_labels_alone_still_require_a_valid_schema_before_insertion() {
+    let metadata = schema(&[]).replacen("\"instance\"", "\"missing_instance\"", 1);
+    let (endpoint, rx, server) = mock(vec![Reply::error(200, &metadata)]);
+    let mut writer = writer(endpoint);
+    writer.schema_checked = false;
+    let mut data = (*batch()).clone().into_data();
+    data.rows[1].labels = [
+        ("host".into(), "explicit-host".into()),
+        ("instance".into(), "explicit-instance".into()),
+    ]
+    .into();
+    let error = writer
+        .write_group(&[Arc::new(Batch::from(data))], deadline())
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Permanent);
+    assert_eq!(error.outcome, CommitOutcome::NotCommitted);
+    assert!(error.message.contains("label column"));
+    server.join().unwrap();
+    assert!(rx.recv().unwrap().query["query"].starts_with("SELECT"));
+}
+
+#[test]
 fn later_label_refreshes_missing_metadata_once_and_then_uses_the_cache() {
-    let metadata = schema(&[("distributions", "new.route", "String")]);
+    // A name already known on counters can still require a refresh on distributions.
+    let existing = ("counters", "new.route", "UInt64");
+    let metadata = schema(&[existing, ("distributions", "new.route", "String")])
+        .lines()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n");
     let (endpoint, rx, server) = mock(vec![
-        Reply::error(200, &schema(&[])),
+        Reply::error(200, &schema(&[existing])),
         Reply::success(),
         Reply::success(),
         Reply::error(200, &metadata),
@@ -758,6 +782,7 @@ fn schema_verification_checks_required_subset_without_engine_constraints() {
         schema.replace("DateTime", "DateTime64(9)"),
         schema.replace("p95", "unused"),
         schema.replace("host", "other_host"),
+        format!("{schema}{schema}"),
     ] {
         let (endpoint, _, server) = mock(vec![Reply::error(200, &invalid_schema)]);
         let error = ClickHouseBatchWriter::new(ClickHouseConfig {

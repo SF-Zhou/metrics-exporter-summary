@@ -379,7 +379,7 @@ pub struct ClickHouseBatchWriter {
     endpoint: Url,
     client: Option<Client>,
     schema_checked: bool,
-    schema_columns: BTreeMap<(String, String), String>,
+    schema_columns: [BTreeMap<String, String>; 2],
 }
 
 impl fmt::Debug for ClickHouseBatchWriter {
@@ -403,7 +403,7 @@ impl ClickHouseBatchWriter {
             endpoint,
             client: None,
             schema_checked: false,
-            schema_columns: BTreeMap::new(),
+            schema_columns: Default::default(),
         })
     }
 
@@ -486,9 +486,13 @@ impl ClickHouseBatchWriter {
         for (batch, cached) in batches {
             for row in &batch.rows {
                 check_deadline(deadline, CommitOutcome::NotCommitted)?;
-                let index = table_index(row);
-                required_labels[index].extend(["host", "instance"]);
-                required_labels[index].extend(row.labels.keys().map(String::as_str));
+                // verify_schema checks both default columns on both tables.
+                required_labels[table_index(row)].extend(
+                    row.labels
+                        .keys()
+                        .map(String::as_str)
+                        .filter(|&key| !matches!(key, "host" | "instance")),
+                );
             }
             if let Some(bodies) = cached {
                 for (index, body) in bodies.iter().enumerate() {
@@ -567,23 +571,21 @@ impl ClickHouseBatchWriter {
                 e.outcome = CommitOutcome::NotCommitted;
                 e
             })?;
-        let mut columns: BTreeMap<(String, String), String> = BTreeMap::new();
+        let mut metadata = BTreeMap::<String, BTreeMap<String, String>>::new();
         for line in body.split(|b| *b == b'\n').filter(|line| !line.is_empty()) {
             let table: SchemaTable = serde_json::from_slice(line)
                 .map_err(|_| invalid("invalid ClickHouse metadata response"))?;
+            let columns = metadata.entry(table.table).or_default();
             for (name, column_type) in table.columns {
-                if columns
-                    .insert((table.table.clone(), name), column_type)
-                    .is_some()
-                {
+                if columns.insert(name, column_type).is_some() {
                     return Err(invalid("duplicate ClickHouse metadata column"));
                 }
             }
         }
-        for (index, table) in names.into_iter().enumerate() {
-            let time_type = columns
-                .get(&(table.clone(), "TIMESTAMP".into()))
-                .map(String::as_str);
+        // Match table_index regardless of the order returned by system.columns.
+        let schema_columns = names.map(|name| metadata.remove(name).unwrap_or_default());
+        for (index, columns) in schema_columns.iter().enumerate() {
+            let time_type = columns.get("TIMESTAMP").map(String::as_str);
             if !time_type.is_some_and(|t| {
                 t == "DateTime" || (t.starts_with("DateTime('") && t.ends_with("')"))
             }) {
@@ -591,9 +593,7 @@ impl ClickHouseBatchWriter {
             }
             for name in ["metricName", "host", "instance"] {
                 if !matches!(
-                    columns
-                        .get(&(table.clone(), name.to_string()))
-                        .map(String::as_str),
+                    columns.get(name).map(String::as_str),
                     Some("String" | "LowCardinality(String)")
                 ) {
                     return Err(invalid(
@@ -602,11 +602,7 @@ impl ClickHouseBatchWriter {
                 }
             }
             for &(name, column_type) in VALUE_COLUMNS[index] {
-                if columns
-                    .get(&(table.clone(), name.to_string()))
-                    .map(String::as_str)
-                    != Some(column_type)
-                {
+                if columns.get(name).map(String::as_str) != Some(column_type) {
                     return Err(invalid(
                         "ClickHouse value column is missing or has the wrong type",
                     ));
@@ -615,7 +611,7 @@ impl ClickHouseBatchWriter {
         }
         // Additional deployed columns, engines, sorting and partition keys belong
         // to the operator. They are deliberately not constrained or modified.
-        self.schema_columns = columns;
+        self.schema_columns = schema_columns;
         self.schema_checked = true;
         Ok(())
     }
@@ -625,31 +621,19 @@ impl ClickHouseBatchWriter {
         required: &[BTreeSet<&str>; 2],
         deadline: Instant,
     ) -> Result<(), WriteError> {
-        let names = [
-            &self.config.tables.counters,
-            &self.config.tables.distributions,
-        ];
-        let missing_cached_column = names.iter().zip(required).any(|(table, labels)| {
-            labels.iter().any(|label| {
-                !self
-                    .schema_columns
-                    .contains_key(&((**table).clone(), (*label).to_string()))
-            })
-        });
+        let missing_cached_column = self
+            .schema_columns
+            .iter()
+            .zip(required)
+            .any(|(columns, labels)| labels.iter().any(|&label| !columns.contains_key(label)));
         if !self.schema_checked || missing_cached_column {
             self.verify_schema(deadline)?;
         }
-        let names = [
-            &self.config.tables.counters,
-            &self.config.tables.distributions,
-        ];
-        for (table, labels) in names.into_iter().zip(required) {
-            for label in labels {
+        for (columns, labels) in self.schema_columns.iter().zip(required) {
+            for &label in labels {
                 check_deadline(deadline, CommitOutcome::NotCommitted)?;
                 if !matches!(
-                    self.schema_columns
-                        .get(&(table.clone(), (*label).to_string()))
-                        .map(String::as_str),
+                    columns.get(label).map(String::as_str),
                     Some("String" | "LowCardinality(String)")
                 ) {
                     return Err(invalid(
@@ -658,7 +642,7 @@ impl ClickHouseBatchWriter {
                 }
             }
         }
-        Ok(())
+        check_deadline(deadline, CommitOutcome::NotCommitted).map(|_| ())
     }
 
     fn insert(&self, table: &str, body: Vec<u8>, deadline: Instant) -> Result<(), WriteError> {
