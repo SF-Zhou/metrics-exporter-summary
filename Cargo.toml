@@ -27,12 +27,16 @@ uuid = { version = "1.29", features = ["v4", "serde"] }
 hostname = "0.4"
 thiserror = "2.0"
 parking_lot = "0.13"
+once_cell = "1.21"
 crossbeam-channel = "0.5"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls", "json", "query"] }
 rmp-serde = "1.3"
 serde_bytes = "0.11"
 tokio = { version = "1.55", features = ["rt-multi-thread", "net", "sync", "time", "signal", "macros", "io-util"] }
 axum = "0.8"
+hyper = { version = "1.13", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
+tower = "0.5"
 bytes = "1.12"
 http = "1.6"
 url = "2.5"
