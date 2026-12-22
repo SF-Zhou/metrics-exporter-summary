@@ -105,7 +105,8 @@
 //! [`Config`] bounds registrations, histogram shards, descriptions, queued batches,
 //! and retries. Its series count is a ceiling: the retained-batch byte budget also
 //! limits registration. Facade registration returns a no-op on rejection.
-//! [`SummaryRecorder::operation`] returns [`RegistrationError`] for the full group.
+//! [`SummaryRecorder::operation`] and [`SummaryRecorder::bind_group`] return
+//! [`RegistrationError`] for the full group.
 //! Inspect [`Control::diagnostics`] for rejected registrations and lost observations.
 //! A full queue drops the newly collected complete batch. There is no durable log.
 //!
@@ -145,7 +146,7 @@ pub use metrics_summary_core::{
     Source, ValidationLimits,
 };
 pub use operation::{OperationGuard, OperationMetrics, RegistrationError};
-pub use registry::{Builder, SummaryRecorder};
+pub use registry::{Builder, MetricHandle, SummaryRecorder};
 
 /// The metrics facade version implemented by this recorder.
 pub use metrics;

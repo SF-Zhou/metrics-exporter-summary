@@ -16,7 +16,7 @@ use metrics_summary_core::{
 use parking_lot::{Mutex, RwLock};
 use std::{
     cell::Cell,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::{
         atomic::{AtomicU8, Ordering},
         Arc,
@@ -122,6 +122,17 @@ impl Builder {
 #[derive(Clone)]
 pub struct SummaryRecorder {
     pub(crate) shared: Arc<Shared>,
+}
+
+/// A typed facade handle returned by [`SummaryRecorder::bind_group`].
+#[derive(Clone, Debug)]
+pub enum MetricHandle {
+    /// Counter for increments or absolute totals.
+    Counter(Counter),
+    /// Gauge for current values.
+    Gauge(Gauge),
+    /// Histogram for observations.
+    Histogram(Histogram),
 }
 
 impl SummaryRecorder {
@@ -402,6 +413,59 @@ impl SummaryRecorder {
         })
     }
 
+    /// Atomically bind a fixed group using the recorder's default labels.
+    ///
+    /// Handles follow the input order and kinds. Names must be distinct. The
+    /// entire group must be new or already registered with compatible kinds.
+    /// A capacity, conflict, validation or lifecycle error publishes no series.
+    pub fn bind_group<const N: usize>(
+        &self,
+        instruments: [(&str, MetricKind); N],
+    ) -> Result<[MetricHandle; N], RegistrationError> {
+        self.registration(|| {
+            let mut names = BTreeSet::new();
+            for (name, _) in &instruments {
+                self.check_name(name)?;
+                if !names.insert(name) {
+                    return Err(RegistrationError::Conflict);
+                }
+            }
+            let requests = instruments.map(|(name, kind)| {
+                let scalar = match kind {
+                    MetricKind::Counter => Scalar::counter(),
+                    MetricKind::Gauge => Scalar::gauge(),
+                    MetricKind::Histogram => Scalar::Histogram,
+                };
+                Binding::new(name, self.shared.default_labels.clone(), scalar)
+            });
+            Ok(self
+                .bind(requests)?
+                .map(|series| match series.scalar.kind() {
+                    MetricKind::Counter => {
+                        MetricHandle::Counter(Counter::from_arc(self.scalar_handle(series)))
+                    }
+                    MetricKind::Gauge => {
+                        MetricHandle::Gauge(Gauge::from_arc(self.scalar_handle(series)))
+                    }
+                    MetricKind::Histogram => MetricHandle::Histogram(self.histogram_handle(series)),
+                }))
+        })
+    }
+
+    fn scalar_handle(&self, series: Arc<Series>) -> Arc<ScalarHandle> {
+        Arc::new(ScalarHandle {
+            shared: self.shared.clone(),
+            series,
+        })
+    }
+
+    fn histogram_handle(&self, series: Arc<Series>) -> Histogram {
+        Histogram::from_arc(Arc::new(HistogramHandle {
+            shared: self.shared.clone(),
+            series,
+        }))
+    }
+
     fn register(&self, scalar: Scalar, key: &Key) -> Option<Arc<Series>> {
         self.registration(|| {
             self.check_name(key.name())?;
@@ -475,8 +539,8 @@ impl SummaryRecorder {
             .map_err(|_| RegistrationError::InvalidMetric)
     }
 
-    // The only groups are a single facade instrument or three distinct operation
-    // names. Preflight all capacities and conflicts before publishing any member.
+    // Callers guarantee distinct names. Preflight all capacities and conflicts
+    // before publishing any member.
     fn bind<const N: usize>(
         &self,
         requests: [Binding; N],
@@ -609,32 +673,71 @@ impl Recorder for SummaryRecorder {
     }
     fn register_counter(&self, key: &Key, _: &Metadata<'_>) -> Counter {
         self.register(Scalar::counter(), key)
-            .map(|series| {
-                Counter::from_arc(Arc::new(ScalarHandle {
-                    shared: self.shared.clone(),
-                    series,
-                }))
-            })
+            .map(|series| Counter::from_arc(self.scalar_handle(series)))
             .unwrap_or_else(Counter::noop)
     }
     fn register_gauge(&self, key: &Key, _: &Metadata<'_>) -> Gauge {
         self.register(Scalar::gauge(), key)
-            .map(|series| {
-                Gauge::from_arc(Arc::new(ScalarHandle {
-                    shared: self.shared.clone(),
-                    series,
-                }))
-            })
+            .map(|series| Gauge::from_arc(self.scalar_handle(series)))
             .unwrap_or_else(Gauge::noop)
     }
     fn register_histogram(&self, key: &Key, _: &Metadata<'_>) -> Histogram {
         self.register(Scalar::Histogram, key)
-            .map(|series| {
-                Histogram::from_arc(Arc::new(HistogramHandle {
-                    shared: self.shared.clone(),
-                    series,
-                }))
-            })
+            .map(|series| self.histogram_handle(series))
             .unwrap_or_else(Histogram::noop)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use metrics_summary_sink_memory::MemorySink;
+    use MetricKind::{Counter, Gauge, Histogram};
+
+    #[test]
+    fn bind_group_rejects_duplicates_and_partial_overlap_without_registration() {
+        let (sink, _) = MemorySink::new(Default::default()).unwrap();
+        let (recorder, control) = Builder::for_service("test", "group")
+            .unwrap()
+            .build(sink)
+            .unwrap();
+        for kind in [Counter, Gauge, Histogram] {
+            assert_eq!(
+                recorder
+                    .bind_group([("same", Counter), ("same", kind)])
+                    .unwrap_err(),
+                RegistrationError::Conflict
+            );
+        }
+        assert_eq!(
+            recorder
+                .bind_group([("first", Gauge), ("", Histogram)])
+                .unwrap_err(),
+            RegistrationError::InvalidMetric
+        );
+        assert_eq!(control.diagnostics().registered_series, 0);
+
+        let group = [("total", Counter), ("current", Gauge), ("size", Histogram)];
+        recorder.bind_group(group).unwrap();
+        assert!(matches!(
+            recorder.bind_group(group).unwrap(),
+            [
+                MetricHandle::Counter(_),
+                MetricHandle::Gauge(_),
+                MetricHandle::Histogram(_)
+            ]
+        ));
+        assert_eq!(
+            recorder
+                .bind_group([("new", Counter), ("current", Gauge)])
+                .unwrap_err(),
+            RegistrationError::Conflict
+        );
+        assert_eq!(
+            recorder.bind_group([("current", Counter)]).unwrap_err(),
+            RegistrationError::Conflict
+        );
+        assert_eq!(control.diagnostics().registered_series, 3);
+        control.shutdown_default().unwrap();
     }
 }
