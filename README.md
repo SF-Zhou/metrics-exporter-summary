@@ -26,11 +26,16 @@ when you need to reproduce their dependency versions.
 
 ## In-process snapshots
 
-Add the recorder, memory sink and `metrics` to your application. In this checkout,
-run `cargo run -p metrics-exporter-summary --example memory` for a complete example.
+Add the recorder and memory sink to your application. Import the recorder's
+`metrics` re-export so your macros and the installed recorder use the same
+facade. If you depend on `metrics` directly, use the 0.25 series. Versions
+0.24 and 0.25 keep separate global recorders.
+
+Run `cargo run -p metrics-exporter-summary --example memory` in this checkout
+for a complete example.
 
 ```rust
-use metrics_exporter_summary::{Builder, Config};
+use metrics_exporter_summary::{metrics, Builder, Config};
 use metrics_summary_sink_memory::{MemorySink, Retention};
 use std::time::Duration;
 

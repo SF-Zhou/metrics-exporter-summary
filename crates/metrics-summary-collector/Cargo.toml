@@ -21,7 +21,7 @@ http = ["dep:axum", "dep:hyper", "dep:hyper-util", "dep:tower"]
 tcp = []
 [dependencies]
 metrics-exporter-summary = { workspace = true, optional = true }
-once_cell = { version = "1.21.4", optional = true }
+once_cell = { workspace = true, optional = true }
 metrics-summary-core.workspace = true
 metrics-summary-protocol.workspace = true
 metrics-summary-sink-clickhouse.workspace = true
@@ -29,9 +29,9 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 axum = { workspace = true, optional = true }
-hyper = { version = "1.11.1", features = ["server", "http1"], optional = true }
-hyper-util = { version = "0.1.21", features = ["tokio", "service"], optional = true }
-tower = { version = "0.5.3", optional = true }
+hyper = { workspace = true, optional = true }
+hyper-util = { workspace = true, optional = true }
+tower = { workspace = true, optional = true }
 sha2.workspace = true
 subtle.workspace = true
 thiserror.workspace = true

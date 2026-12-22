@@ -19,30 +19,34 @@ metrics-summary-sink-clickhouse = { path = "crates/metrics-summary-sink-clickhou
 metrics-summary-protocol = { path = "crates/metrics-summary-protocol", version = "0.1.0-alpha" }
 metrics-summary-sink-remote = { path = "crates/metrics-summary-sink-remote", version = "0.1.0-alpha" }
 metrics-summary-collector = { path = "crates/metrics-summary-collector", version = "0.1.0-alpha" }
-metrics = "0.24.6"
-tdigest = "1.0.1"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
-uuid = { version = "1.26.1", features = ["v4", "serde"] }
-hostname = "0.4.2"
-thiserror = "2.0.21"
-parking_lot = "0.12.5"
-crossbeam-channel = "0.5.17"
-reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "rustls", "json", "query"] }
-rmp-serde = "1.3.1"
-serde_bytes = "0.11.19"
-tokio = { version = "1.53.1", features = ["rt-multi-thread", "net", "sync", "time", "signal", "macros", "io-util"] }
-axum = "0.8.9"
-bytes = "1.12.1"
-http = "1.5.0"
-url = "2.5.8"
-tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
-clap = { version = "4.6.7", features = ["derive", "env"] }
-toml = "1.1.6"
-sha2 = "0.11.0"
-assert_no_alloc = { version = "1.1.2", default-features = false, features = ["warn_debug", "warn_release"] }
-subtle = "2.6.1"
+metrics = "0.25"
+tdigest = "1.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+uuid = { version = "1.29", features = ["v4", "serde"] }
+hostname = "0.4"
+thiserror = "2.0"
+parking_lot = "0.13"
+once_cell = "1.21"
+crossbeam-channel = "0.5"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls", "json", "query"] }
+rmp-serde = "1.3"
+serde_bytes = "0.11"
+tokio = { version = "1.55", features = ["rt-multi-thread", "net", "sync", "time", "signal", "macros", "io-util"] }
+axum = "0.8"
+hyper = { version = "1.13", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
+tower = "0.5"
+bytes = "1.12"
+http = "1.6"
+url = "2.5"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+clap = { version = "4.6", features = ["derive", "env"] }
+toml = "1.2"
+sha2 = "0.11"
+assert_no_alloc = { version = "1.1", default-features = false, features = ["warn_debug", "warn_release"] }
+subtle = "2.6"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
