@@ -74,7 +74,10 @@ JSON output includes registration and shard creation costs, record and
 collection timings, sink write timings, scheduling lag, diagnostics, memory
 estimates and sample counts. The benchmark asserts successful delivery of all
 3,200,000 observations, no retries or registration/shard rejection, and complete
-retained snapshots without a retention gap.
+retained snapshots without a retention gap. Collection timings come from
+periodic diagnostics polls and a final read after shutdown. Each observed
+collection sequence contributes at most one measurement. Very close collections
+can occur between polls.
 
 ## ClickHouse and remote backends
 
