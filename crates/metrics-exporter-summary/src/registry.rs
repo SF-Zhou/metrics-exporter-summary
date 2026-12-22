@@ -8,6 +8,7 @@ use crate::{
     scalar::{Scalar, ScalarHandle},
     Config,
 };
+use hashbrown::{hash_table::Entry, HashTable};
 use metrics::{Counter, Gauge, Histogram, Key, KeyName, Metadata, Recorder, SharedString, Unit};
 use metrics_summary_core::{
     effective_labels, Batch, BatchId, Labels, MetricKind, MetricValue, Row, Sink, Source,
@@ -19,7 +20,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     sync::{
         atomic::{AtomicU8, Ordering},
-        Arc,
+        Arc, Weak,
     },
     time::Instant,
 };
@@ -38,6 +39,50 @@ pub(crate) fn suppress() {
 }
 pub(crate) fn is_suppressed() -> bool {
     SUPPRESSED.try_with(Cell::get).unwrap_or(true)
+}
+
+const FAST_SHARDS: usize = 16;
+
+/// Order-independent `metrics::Key` equality without `Key::eq`'s `>= 8`-label `Vec` allocations.
+/// Admitted keys contain no duplicate label names, so equal length plus inclusion proves equality.
+fn keys_equal_no_alloc(stored: &Key, probe: &Key) -> bool {
+    if stored.get_hash() != probe.get_hash() || stored.name() != probe.name() {
+        return false;
+    }
+    let (la, lb) = (stored.labels().as_slice(), probe.labels().as_slice());
+    la.len() == lb.len() && (la == lb || la.iter().all(|label| lb.contains(label)))
+}
+
+#[repr(align(128))]
+struct FastShard<H>(RwLock<HashTable<(Key, H)>>);
+
+struct FastMap<H>([FastShard<H>; FAST_SHARDS]);
+
+impl<H> Default for FastMap<H> {
+    fn default() -> Self {
+        Self(std::array::from_fn(|_| {
+            FastShard(RwLock::new(HashTable::new()))
+        }))
+    }
+}
+
+impl<H> FastMap<H> {
+    fn shard(&self, hash: u64) -> &RwLock<HashTable<(Key, H)>> {
+        &self.0[((hash >> 32) as usize) & (FAST_SHARDS - 1)].0
+    }
+
+    fn clear(&self) {
+        for shard in &self.0 {
+            drop(std::mem::take(&mut *shard.0.write()));
+        }
+    }
+}
+
+#[derive(Default)]
+struct FastRegistry {
+    counters: FastMap<Counter>,
+    gauges: FastMap<Gauge>,
+    histograms: FastMap<Histogram>,
 }
 
 /// Configures a recorder and starts its dedicated sampler and writer threads.
@@ -96,6 +141,7 @@ impl Builder {
         empty
             .validate(&self.config.validation)
             .map_err(|e| BuildError(e.to_string()))?;
+        let fast = Arc::new(FastRegistry::default());
         let shared = Arc::new(Shared {
             source: self.source,
             default_labels,
@@ -108,12 +154,13 @@ impl Builder {
                 reserved_batch_bytes: empty.estimated_bytes(),
                 ..Registry::default()
             }),
+            fast: Arc::downgrade(&fast),
             lifecycle: AtomicU8::new(RUNNING),
             diagnostics: Diagnostics::default(),
             last_error: Mutex::new(None),
         });
         let control = Control::start(shared.clone(), Box::new(sink))?;
-        Ok((SummaryRecorder { shared }, control))
+        Ok((SummaryRecorder { shared, fast }, control))
     }
 }
 
@@ -122,6 +169,7 @@ impl Builder {
 #[derive(Clone)]
 pub struct SummaryRecorder {
     pub(crate) shared: Arc<Shared>,
+    fast: Arc<FastRegistry>,
 }
 
 /// A typed facade handle returned by [`SummaryRecorder::bind_group`].
@@ -156,6 +204,7 @@ pub(crate) struct Shared {
     pub compressor: Option<Compressor>,
     pub clock: Arc<dyn crate::Clock>,
     pub registry: Mutex<Registry>,
+    fast: Weak<FastRegistry>,
     pub lifecycle: AtomicU8,
     pub diagnostics: Diagnostics,
     pub last_error: Mutex<Option<crate::LastWriteError>>,
@@ -199,6 +248,11 @@ impl Shared {
     }
     pub fn finish(&self) {
         let registry = std::mem::take(&mut *self.registry.lock());
+        if let Some(fast) = self.fast.upgrade() {
+            fast.counters.clear();
+            fast.gauges.clear();
+            fast.histograms.clear();
+        }
         // Also synchronize a failure shutdown with in-progress shard reservations.
         for producer in registry.producers.values() {
             producer.synchronize();
@@ -476,6 +530,46 @@ impl SummaryRecorder {
         .ok()
     }
 
+    fn register_cached<H: Clone>(
+        &self,
+        cache: &FastMap<H>,
+        scalar: Scalar,
+        key: &Key,
+        make: impl FnOnce(Arc<Series>) -> H,
+    ) -> Option<H> {
+        if !self.shared.can_record() {
+            return None;
+        }
+        let hash = key.get_hash();
+        let shard = cache.shard(hash);
+        if let Some((_, handle)) = shard
+            .read()
+            .find(hash, |(stored, _)| keys_equal_no_alloc(stored, key))
+        {
+            return Some(handle.clone());
+        }
+        let series = self.register(scalar, key)?;
+        let mut table = shard.write();
+        // Finish clears shards after lifecycle leaves RUNNING; do not repopulate L1 once closing.
+        if !self.shared.running() {
+            return Some(make(series));
+        }
+        Some(
+            match table.entry(
+                hash,
+                |(stored, _)| keys_equal_no_alloc(stored, key),
+                |(stored, _)| stored.get_hash(),
+            ) {
+                Entry::Occupied(entry) => entry.get().1.clone(),
+                Entry::Vacant(slot) => {
+                    let handle = make(series);
+                    slot.insert((key.to_retained(), handle.clone()));
+                    handle
+                }
+            },
+        )
+    }
+
     fn registration<T>(
         &self,
         register: impl FnOnce() -> Result<T, RegistrationError>,
@@ -672,27 +766,73 @@ impl Recorder for SummaryRecorder {
         self.describe(MetricKind::Histogram, key, unit, description);
     }
     fn register_counter(&self, key: &Key, _: &Metadata<'_>) -> Counter {
-        self.register(Scalar::counter(), key)
-            .map(|series| Counter::from_arc(self.scalar_handle(series)))
-            .unwrap_or_else(Counter::noop)
+        self.register_cached(&self.fast.counters, Scalar::counter(), key, |series| {
+            Counter::from_arc(self.scalar_handle(series))
+        })
+        .unwrap_or_else(Counter::noop)
     }
     fn register_gauge(&self, key: &Key, _: &Metadata<'_>) -> Gauge {
-        self.register(Scalar::gauge(), key)
-            .map(|series| Gauge::from_arc(self.scalar_handle(series)))
-            .unwrap_or_else(Gauge::noop)
+        self.register_cached(&self.fast.gauges, Scalar::gauge(), key, |series| {
+            Gauge::from_arc(self.scalar_handle(series))
+        })
+        .unwrap_or_else(Gauge::noop)
     }
     fn register_histogram(&self, key: &Key, _: &Metadata<'_>) -> Histogram {
-        self.register(Scalar::Histogram, key)
-            .map(|series| self.histogram_handle(series))
-            .unwrap_or_else(Histogram::noop)
+        self.register_cached(&self.fast.histograms, Scalar::Histogram, key, |series| {
+            self.histogram_handle(series)
+        })
+        .unwrap_or_else(Histogram::noop)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use metrics::Label;
     use metrics_summary_sink_memory::MemorySink;
     use MetricKind::{Counter, Gauge, Histogram};
+
+    fn cleared<H>(map: &FastMap<H>) -> bool {
+        map.0.iter().all(|s| {
+            let table = s.0.read();
+            table.is_empty() && table.capacity() == 0
+        })
+    }
+
+    #[test]
+    fn fast_cache_matches_permutations_rejects_duplicates_and_clears_on_shutdown() {
+        let mk = |labels: Vec<Label>| Key::from_parts("http.requests", labels);
+        let stored = mk((0..10)
+            .map(|i| Label::new(format!("k{i}"), format!("v{i}")))
+            .collect());
+        let rev = mk((0..10)
+            .rev()
+            .map(|i| Label::new(format!("k{i}"), format!("v{i}")))
+            .collect());
+        let dup = mk((0..10).map(|_| Label::new("k0", "v0")).collect());
+        let diff = mk((0..10).map(|i| Label::new(format!("k{i}"), "x")).collect());
+        assert!(keys_equal_no_alloc(&stored, &rev));
+        assert!(!keys_equal_no_alloc(&stored, &dup));
+        assert!(!keys_equal_no_alloc(&stored, &diff));
+
+        let (sink, _) = MemorySink::new(Default::default()).unwrap();
+        let (recorder, control) = Builder::for_service("fast", "w")
+            .unwrap()
+            .build(sink)
+            .unwrap();
+        metrics::with_local_recorder(&recorder, || {
+            metrics::counter!("c").increment(1);
+            metrics::gauge!("g").set(1.0);
+            metrics::histogram!("h").record(1.0);
+        });
+        assert!(!cleared(&recorder.fast.counters));
+        assert!(control.shutdown_default().unwrap().is_success());
+        assert!(cleared(&recorder.fast.counters));
+        assert!(cleared(&recorder.fast.gauges));
+        assert!(cleared(&recorder.fast.histograms));
+        metrics::with_local_recorder(&recorder, || metrics::counter!("late").increment(1));
+        assert!(cleared(&recorder.fast.counters));
+    }
 
     #[test]
     fn bind_group_rejects_duplicates_and_partial_overlap_without_registration() {

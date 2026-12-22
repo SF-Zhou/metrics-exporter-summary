@@ -144,3 +144,92 @@ fn cached_scalar_handles_do_not_allocate() {
         metrics_exporter_summary::MetricValue::GaugeSnapshot { current_value: 1 }
     );
 }
+
+#[test]
+fn cached_registry_lookups_with_many_labels_do_not_allocate() {
+    use metrics::{Key, Label, Level, Metadata, Recorder};
+
+    let labels = |n: usize, rev: bool| -> Vec<Label> {
+        let it = (0..n).map(|i| Label::new(format!("l{i}"), format!("v{i}")));
+        if rev {
+            it.rev().collect()
+        } else {
+            it.collect()
+        }
+    };
+    let (sink, _) = MemorySink::new(Retention::default()).unwrap();
+    let (recorder, control) = Builder::new(Source {
+        application: "zero-alloc-l1".into(),
+        instance: "worker".into(),
+        hostname: "host-a".into(),
+        attributes: BTreeMap::new(),
+    })
+    .config(Config {
+        collect_interval: None,
+        buffer_capacity: 64,
+        ..Default::default()
+    })
+    .build(sink)
+    .unwrap();
+
+    let meta = Metadata::new(module_path!(), Level::INFO, Some(module_path!()));
+    let (c_ord, c_rev) = (
+        Key::from_parts("l1.c", labels(10, false)),
+        Key::from_parts("l1.c", labels(10, true)),
+    );
+    let (g_ord, g_rev) = (
+        Key::from_parts("l1.g", labels(10, false)),
+        Key::from_parts("l1.g", labels(10, true)),
+    );
+    let (h_ord, h_rev) = (
+        Key::from_parts("l1.h", labels(10, false)),
+        Key::from_parts("l1.h", labels(10, true)),
+    );
+    let mut explicit = labels(8, true);
+    explicit.push(Label::new("host", "host-a"));
+    let alias_explicit = Key::from_parts("l1.c8", explicit);
+    let alias_omitted = Key::from_parts("l1.c8", labels(8, false));
+
+    let run = || {
+        let _ = recorder.register_counter(&c_ord, &meta);
+        let _ = recorder.register_counter(&c_rev, &meta);
+        let _ = recorder.register_gauge(&g_ord, &meta);
+        let _ = recorder.register_gauge(&g_rev, &meta);
+        let _ = recorder.register_histogram(&h_ord, &meta);
+        let _ = recorder.register_histogram(&h_rev, &meta);
+        let _ = recorder.register_counter(&alias_omitted, &meta);
+        let _ = recorder.register_counter(&alias_explicit, &meta);
+        metrics::counter!(
+            "l1.mc",
+            "l0" => "v0", "l1" => "v1", "l2" => "v2", "l3" => "v3", "l4" => "v4",
+            "l5" => "v5", "l6" => "v6", "l7" => "v7", "l8" => "v8", "l9" => "v9"
+        )
+        .increment(1);
+        metrics::gauge!(
+            "l1.mg",
+            "l0" => "v0", "l1" => "v1", "l2" => "v2", "l3" => "v3", "l4" => "v4",
+            "l5" => "v5", "l6" => "v6", "l7" => "v7", "l8" => "v8", "l9" => "v9"
+        )
+        .set(1.0);
+        metrics::histogram!(
+            "l1.mh",
+            "l0" => "v0", "l1" => "v1", "l2" => "v2", "l3" => "v3", "l4" => "v4",
+            "l5" => "v5", "l6" => "v6", "l7" => "v7", "l8" => "v8", "l9" => "v9"
+        )
+        .record(2.0);
+    };
+
+    metrics::with_local_recorder(&recorder, || {
+        run();
+        reset_violation_count();
+        assert_no_alloc(|| {
+            for _ in 0..16 {
+                run();
+            }
+        });
+        assert_eq!(violation_count(), 0);
+    });
+    assert_eq!(control.diagnostics().registrations_rejected, 0);
+    assert_eq!(control.diagnostics().accepted_histogram_samples, 17);
+    assert!(control.shutdown_default().unwrap().is_success());
+}

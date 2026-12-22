@@ -195,6 +195,8 @@ Histogram 与标量可以同名；Counter 与 Gauge 共享 `counters.val`，相�
 
 注册时分配 recorder 生命周期内不复用的 `MetricId`。Histogram 另外使用从零开始的稠密索引，标量不会占用索引空间。TLS 按 recorder 的会话 UUID 区分实例。
 
+通用 `register_*` 另维护 16 分片的已校验 `metrics::Key` 读锁句柄缓存：命中时复用 `Key` 预计算哈希与无分配标签集合比对，无需再次构造规范化标签或争抢全局注册表锁；仅通过完整准入的序列才会写入该缓存，被拒注册不留状态。高频热点路径仍应直接缓存返回的 `handle` 或使用 `operation`。
+
 ### 4.2 Histogram handle
 
 `metrics::Histogram` 可跨线程共享。handle 保存指标身份和必要的共享所有权；每次 `record()` 按当前 OS 线程选择分片，不能绑定到创建 handle 的线程。异步任务跨线程恢复后会自然写入新的线程分片。[Histogram API](https://docs.rs/metrics/latest/metrics/struct.Histogram.html)
@@ -618,7 +620,7 @@ collector 是另一进程，需要单独预算网络接收与解码、待处理 
 
 Collector 默认编译 `self-metrics` 功能，运行时默认关闭。将 `[self_metrics]` 下的 `enabled` 设为 `true` 后，独立 Recorder 使用单独的 `ClickHouseSink` 直写同一数据库，复用现有表结构。自监控批次不进入业务准入、去重、合批和 ACK 路径，也不安装全局 Recorder。指标统一使用 `collector.` 前缀，只带 `host` 和 `instance` 标签。上报失败不改变业务批次的确认结果。关闭时在服务剩余超时预算内为最后一次上报最多等待一秒。配置及统计口径见[部署指南](deploy/collector/README.md#collector-self-monitoring)。
 
-当前 sampler、writer 及可选的压缩线程抑制通过本 recorder 产生的嵌套埋点；诊断通过独立计数读取。`Control::last_write_error()` 保留最近一次写入/flush 错误及时间，消息限制为 1024 个 Unicode 字符，即使重试恢复也保留，以便故障定位。Closed 时替换整个注册表以释放峰值 HashMap 容量；用户仍持有的 handle 和 snapshot 引用按各自所有权释放。
+当前 sampler、writer 及可选的压缩线程抑制通过本 recorder 产生的嵌套埋点；诊断通过独立计数读取。`Control::last_write_error()` 保留最近一次写入/flush 错误及时间，消息限制为 1024 个 Unicode 字符，即使重试恢复也保留，以便故障定位。Closed 时替换整个注册表并清空分片句柄缓存以释放峰值表容量；用户仍持有的 handle 和 snapshot 引用按各自所有权释放。
 
 ## 9. 算法与依赖选择
 
