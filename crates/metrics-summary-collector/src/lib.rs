@@ -94,7 +94,7 @@ use metrics_summary_sink_clickhouse::ClickHouseBatchWriter;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeSet, HashMap, VecDeque},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Condvar, Mutex,
@@ -335,6 +335,70 @@ struct Entry {
     completion: watch::Sender<Completion>,
     terminal_at: Option<Instant>,
 }
+// Only terminal entries are eligible for TTL and capacity eviction. Keeping
+// their exact keys lets retries replace a failed completion without leaving
+// stale expiry records or forcing a scan of all pending batches.
+#[derive(Default)]
+struct Dedup {
+    entries: HashMap<BatchId, Entry>,
+    completed: BTreeSet<(Instant, BatchId)>,
+}
+impl Dedup {
+    fn expire(&mut self, now: Instant, ttl: Duration) {
+        while self
+            .completed
+            .first()
+            .is_some_and(|(at, _)| now.duration_since(*at) >= ttl)
+        {
+            self.evict_oldest();
+        }
+    }
+
+    fn evict_oldest(&mut self) -> bool {
+        if let Some((_, id)) = self.completed.pop_first() {
+            self.entries.remove(&id);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn admit(
+        &mut self,
+        id: BatchId,
+        fingerprint: [u8; 32],
+        capacity: usize,
+    ) -> Option<watch::Receiver<Completion>> {
+        if let Some(entry) = self.entries.get(&id) {
+            // The caller has already checked the fingerprint and handled
+            // duplicates. A dropped batch can reuse its slot even at capacity.
+            let at = entry.terminal_at?;
+            self.completed.remove(&(at, id));
+        } else if self.entries.len() >= capacity && !self.evict_oldest() {
+            return None;
+        }
+        let (completion, receiver) = watch::channel(Completion::Pending);
+        self.entries.insert(
+            id,
+            Entry {
+                fingerprint,
+                completion,
+                terminal_at: None,
+            },
+        );
+        Some(receiver)
+    }
+
+    fn finish(&mut self, id: BatchId, completion: Completion, at: Instant) {
+        let entry = self
+            .entries
+            .get_mut(&id)
+            .expect("pending entries cannot be evicted");
+        entry.terminal_at = Some(at);
+        self.completed.insert((at, id));
+        entry.completion.send_replace(completion);
+    }
+}
 struct Accepted {
     batch: Arc<Batch>,
     bytes: usize,
@@ -343,7 +407,7 @@ struct Accepted {
 }
 struct State {
     queue: VecDeque<Accepted>,
-    entries: HashMap<BatchId, Entry>,
+    dedup: Dedup,
     pending_batches: usize,
     pending_bytes: usize,
     closing: bool,
@@ -502,7 +566,7 @@ impl Collector {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 queue: VecDeque::new(),
-                entries: HashMap::new(),
+                dedup: Dedup::default(),
                 pending_batches: 0,
                 pending_bytes: 0,
                 closing: false,
@@ -585,7 +649,7 @@ impl Collector {
                 .values()
                 .min()
                 .map_or(0, |i| i.elapsed().as_millis().min(u64::MAX as u128) as u64),
-            dedup_entries: state.entries.len(),
+            dedup_entries: state.dedup.entries.len(),
             closing: state.closing,
         }
     }
@@ -725,10 +789,8 @@ impl Collector {
             }
             let now = Instant::now();
             let ttl = Duration::from_millis(config.dedup_ttl_ms);
-            state
-                .entries
-                .retain(|_, e| e.terminal_at.is_none_or(|t| now.duration_since(t) < ttl));
-            let existing = if let Some(entry) = state.entries.get(&id) {
+            state.dedup.expire(now, ttl);
+            let existing = if let Some(entry) = state.dedup.entries.get(&id) {
                 if entry.fingerprint != fingerprint {
                     return self.reject(
                         Some(id),
@@ -751,49 +813,28 @@ impl Collector {
             };
             if let Some(receiver) = existing {
                 Ok(receiver)
+            } else if state.pending_batches >= config.max_pending_batches
+                || bytes > config.max_pending_bytes.saturating_sub(state.pending_bytes)
+            {
+                Err("collector pending capacity exhausted")
+            } else if let Some(rx) = state.dedup.admit(id, fingerprint, config.dedup_capacity) {
+                state.pending_batches += 1;
+                state.pending_bytes += bytes;
+                state.oldest_pending.insert(id, now);
+                state.queue.push_back(Accepted {
+                    batch: Arc::new(batch),
+                    bytes,
+                    encoded_bytes,
+                    accepted_at: now,
+                });
+                self.shared()
+                    .counters
+                    .accepted
+                    .fetch_add(1, Ordering::Relaxed);
+                self.shared().wake.notify_one();
+                Ok(rx)
             } else {
-                if state.entries.len() >= config.dedup_capacity {
-                    let oldest = state
-                        .entries
-                        .iter()
-                        .filter_map(|(id, e)| e.terminal_at.map(|t| (*id, t)))
-                        .min_by_key(|(_, t)| *t)
-                        .map(|(id, _)| id);
-                    if let Some(oldest) = oldest {
-                        state.entries.remove(&oldest);
-                    }
-                }
-                if state.pending_batches >= config.max_pending_batches
-                    || bytes > config.max_pending_bytes.saturating_sub(state.pending_bytes)
-                    || state.entries.len() >= config.dedup_capacity
-                {
-                    Err("collector pending or dedup capacity exhausted")
-                } else {
-                    let (tx, rx) = watch::channel(Completion::Pending);
-                    state.entries.insert(
-                        id,
-                        Entry {
-                            fingerprint,
-                            completion: tx,
-                            terminal_at: None,
-                        },
-                    );
-                    state.pending_batches += 1;
-                    state.pending_bytes += bytes;
-                    state.oldest_pending.insert(id, now);
-                    state.queue.push_back(Accepted {
-                        batch: Arc::new(batch),
-                        bytes,
-                        encoded_bytes,
-                        accepted_at: now,
-                    });
-                    self.shared()
-                        .counters
-                        .accepted
-                        .fetch_add(1, Ordering::Relaxed);
-                    self.shared().wake.notify_one();
-                    Ok(rx)
-                }
+                Err("collector dedup capacity exhausted")
             }
         };
         let mut completion = match admission {
@@ -1083,10 +1124,9 @@ fn worker(shared: &Arc<Shared>, writer: &mut dyn GroupWriter) {
             state.pending_batches -= 1;
             state.pending_bytes -= accepted.bytes;
             state.oldest_pending.remove(&accepted.batch.id);
-            if let Some(entry) = state.entries.get_mut(&accepted.batch.id) {
-                entry.completion.send_replace(completion.clone());
-                entry.terminal_at = Some(Instant::now());
-            }
+            state
+                .dedup
+                .finish(accepted.batch.id, completion.clone(), Instant::now());
             if success {
                 shared.counters.written.fetch_add(1, Ordering::Relaxed);
             } else {

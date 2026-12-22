@@ -909,3 +909,45 @@ async fn completed_http_and_tcp_connections_release_the_single_shared_slot() {
     tcp_server.await.unwrap();
     assert!(collector.shutdown(deadline()).await.drained);
 }
+
+#[test]
+fn dedup_retries_replace_only_their_own_expiry_and_never_evict_pending() {
+    let mut cache = Dedup::default();
+    let first = batch(1).id;
+    let retry = batch(2).id;
+    let pending = batch(3).id;
+    let next = batch(4).id;
+    let at = Instant::now();
+    let ttl = Duration::from_secs(10);
+    const CAP: usize = 3;
+
+    for id in [first, retry, pending] {
+        assert!(cache.admit(id, [0; 32], CAP).is_some());
+    }
+    assert!(cache.admit(next, [0; 32], CAP).is_none());
+    cache.finish(first, Completion::Written, at);
+    for i in 1..100 {
+        cache.finish(
+            retry,
+            Completion::Dropped {
+                unknown: false,
+                message: String::new(),
+            },
+            at + Duration::from_millis(i),
+        );
+        assert!(cache.admit(retry, [0; 32], CAP).is_some());
+        assert_eq!(cache.completed.len(), 1);
+        assert!(cache.entries.contains_key(&first));
+    }
+
+    cache.finish(retry, Completion::Written, at + Duration::from_secs(1));
+    assert!(cache.admit(next, [0; 32], CAP).is_some());
+    assert!(!cache.entries.contains_key(&first));
+    cache.expire(at + ttl + Duration::from_millis(100), ttl);
+    assert!(cache.entries.contains_key(&retry));
+    cache.expire(at + ttl + Duration::from_secs(1), ttl);
+    assert!(!cache.entries.contains_key(&retry));
+    assert!(cache.completed.is_empty());
+    assert!(cache.entries.contains_key(&pending));
+    assert!(cache.entries.contains_key(&next));
+}
