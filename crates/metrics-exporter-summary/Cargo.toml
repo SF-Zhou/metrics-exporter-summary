@@ -40,3 +40,7 @@ harness = false
 [[bench]]
 name = "capacity"
 harness = false
+
+[[bench]]
+name = "operation"
+harness = false

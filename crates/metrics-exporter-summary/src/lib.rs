@@ -57,8 +57,9 @@
 //!
 //! For a service, [`Builder::for_service`] discovers the OS hostname and
 //! [`SummaryRecorder::install`] installs the recorder globally. Keep [`Control`]
-//! separately. The [HTTP server example] demonstrates cached handles, request
-//! cancellation, periodic collection, and graceful shutdown.
+//! separately. For request metrics, bind a group with [`SummaryRecorder::operation`]
+//! once and borrow its [`OperationGuard`] across the request. The [HTTP server example]
+//! demonstrates cancellation, periodic collection, and graceful shutdown.
 //!
 //! # Choose an output
 //!
@@ -103,8 +104,9 @@
 //!
 //! [`Config`] bounds registrations, histogram shards, descriptions, queued batches,
 //! and retries. Its series count is a ceiling: the retained-batch byte budget also
-//! limits registration. Rejected handles are no-ops; inspect
-//! [`Control::diagnostics`] for rejected registrations and lost observations.
+//! limits registration. Facade registration returns a no-op on rejection.
+//! [`SummaryRecorder::operation`] returns [`RegistrationError`] for the full group.
+//! Inspect [`Control::diagnostics`] for rejected registrations and lost observations.
 //! A full queue drops the newly collected complete batch. There is no durable log.
 //!
 //! Stop and join producers before [`Control::shutdown`]. Both flush and shutdown
@@ -127,6 +129,7 @@ mod config;
 mod control;
 mod diagnostics;
 mod histogram;
+mod operation;
 mod registry;
 mod sampler;
 mod scalar;
@@ -140,6 +143,7 @@ pub use metrics_summary_core::{
     Batch, BatchId, CompletionBoundary, MetricKind, MetricValue, Row, Sink, Source,
     ValidationLimits,
 };
+pub use operation::{OperationGuard, OperationMetrics, RegistrationError};
 pub use registry::{Builder, SummaryRecorder};
 
 /// The metrics facade version implemented by this recorder.

@@ -76,3 +76,27 @@ fn allocator_guard_detects_heap_allocations() {
         "expected assert_no_alloc guard to catch heap allocations in both debug and release builds"
     );
 }
+
+#[test]
+fn prebound_operation_guard_does_not_allocate_below_compression_threshold() {
+    let (sink, _) = MemorySink::new(Retention::default()).unwrap();
+    let (recorder, control) = Builder::for_service("zero-alloc", "worker")
+        .unwrap()
+        .config(Config {
+            collect_interval: None,
+            ..Default::default()
+        })
+        .build(sink)
+        .unwrap();
+    let op = recorder.operation("rpc", [("tag", "read")]).unwrap();
+    drop(op.start());
+    reset_violation_count();
+    assert_no_alloc(|| {
+        for _ in 0..16 {
+            drop(op.start());
+        }
+    });
+    assert_eq!(violation_count(), 0);
+    assert_eq!(control.diagnostics().accepted_histogram_samples, 17);
+    assert!(control.shutdown_default().unwrap().is_success());
+}

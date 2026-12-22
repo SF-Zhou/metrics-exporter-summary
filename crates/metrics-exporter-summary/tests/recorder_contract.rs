@@ -1,5 +1,5 @@
 use metrics_exporter_summary::{
-    metrics, Builder, Config, Control, Lifecycle, MetricValue, SummaryRecorder,
+    metrics, Builder, Config, Control, Lifecycle, MetricValue, RegistrationError, SummaryRecorder,
 };
 use metrics_summary_sink_memory::{MemorySink, Retention, SnapshotReader};
 use std::{
@@ -1062,4 +1062,220 @@ fn striped_accepted_histogram_samples_conserves_across_wrapping_threads() {
         reader.get(report.target).unwrap().histogram_samples(),
         EXPECTED
     );
+}
+
+#[test]
+fn operation_rebinding_cross_thread_completion_and_async_cancellation() {
+    use std::{
+        future::Future,
+        task::{Context, Waker},
+    };
+    let (recorder, control, reader) = setup(Config {
+        max_series: 3,
+        ..Default::default()
+    });
+    let read = recorder.operation("rpc.read", [("tag", "cached")]).unwrap();
+    let same = recorder
+        .operation("rpc.read", [("instance", "worker"), ("tag", "cached")])
+        .unwrap();
+    assert_eq!(control.diagnostics().registered_series, 3);
+
+    let guard = read.start();
+    let mut future = Box::pin(async {
+        let _guard = same.start();
+        std::future::pending::<()>().await;
+    });
+    assert!(future
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+        .is_pending());
+
+    let snapshot = |starts, active, durations| {
+        let report = control.flush(WAIT).unwrap();
+        assert!(report.is_success());
+        let batch = reader.get(report.target).unwrap();
+        assert_eq!(batch.rows.len(), if durations == 0 { 2 } else { 3 });
+        for row in &batch.rows {
+            assert_eq!(row.labels["tag"], "cached");
+            match row.name.as_str() {
+                "rpc.read.total" => {
+                    assert_eq!(row.unit.as_deref(), Some("count"));
+                    assert_eq!(
+                        row.value,
+                        MetricValue::CounterDelta {
+                            delta_value: starts
+                        }
+                    );
+                }
+                "rpc.read.in_flight" => {
+                    assert_eq!(row.unit.as_deref(), Some("count"));
+                    assert_eq!(
+                        row.value,
+                        MetricValue::GaugeSnapshot {
+                            current_value: active
+                        }
+                    );
+                }
+                "rpc.read.duration" => {
+                    assert_eq!(row.unit.as_deref(), Some("nanoseconds"));
+                    assert!(
+                        matches!(row.value, MetricValue::HistogramSummary { count, min, .. } if count == durations && min >= 0.0)
+                    );
+                }
+                _ => panic!("unexpected metric"),
+            }
+        }
+    };
+    snapshot(2, 2, 0);
+    thread::scope(|scope| scope.spawn(move || drop(guard)).join().unwrap());
+    snapshot(0, 1, 1);
+    drop(future);
+    snapshot(0, 0, 1);
+
+    assert!(control.shutdown(WAIT).unwrap().is_success());
+    drop(read.start());
+    assert!(matches!(
+        recorder.operation("late", []),
+        Err(RegistrationError::Closed)
+    ));
+    assert_eq!(control.diagnostics().closing_rejections, 2);
+    assert_eq!(control.diagnostics().accepted_histogram_samples, 2);
+}
+
+#[test]
+fn operation_admission_is_atomic_and_isolated_from_facade_updates() {
+    for config in [
+        Config {
+            max_series: 2,
+            ..Default::default()
+        },
+        Config {
+            max_descriptions: 2,
+            ..Default::default()
+        },
+        Config {
+            max_description_bytes: 600,
+            ..Default::default()
+        },
+    ] {
+        let (recorder, control, _) = setup(config);
+        assert!(matches!(
+            recorder.operation("rpc", []),
+            Err(RegistrationError::Capacity)
+        ));
+        assert_eq!(control.diagnostics().registered_series, 0);
+        metrics::with_local_recorder(&recorder, || {
+            metrics::counter!("rpc.total").increment(1);
+            metrics::gauge!("rpc.in_flight").set(0.0);
+        });
+        assert_eq!(control.diagnostics().registered_series, 2);
+        assert_eq!(control.diagnostics().registrations_rejected, 1);
+        assert!(control.shutdown(WAIT).unwrap().is_success());
+    }
+
+    let (recorder, control, reader) = setup(Config::default());
+    assert!(matches!(
+        recorder.operation("rpc", [("k", "1"), ("k", "2")]),
+        Err(RegistrationError::InvalidMetric)
+    ));
+    metrics::with_local_recorder(&recorder, || {
+        metrics::histogram!("read.duration").record(1.0);
+        metrics::describe_histogram!("write.duration", metrics::Unit::Seconds, "seconds");
+    });
+    assert!(matches!(
+        recorder.operation("read", []),
+        Err(RegistrationError::Conflict)
+    ));
+    assert!(matches!(
+        recorder.operation("write", []),
+        Err(RegistrationError::Conflict)
+    ));
+    assert_eq!(control.diagnostics().registered_series, 1);
+    assert_eq!(control.diagnostics().unit_conflicts, 1);
+    let rpc = recorder.operation("rpc", []).unwrap();
+    metrics::with_local_recorder(&recorder, || {
+        metrics::counter!("rpc.total").absolute(99);
+        metrics::gauge!("rpc.in_flight").set(99.0);
+        metrics::histogram!("rpc.duration").record(99.0);
+    });
+    drop(rpc.start());
+    assert_eq!(control.diagnostics().registrations_rejected, 6);
+    let report = control.shutdown(WAIT).unwrap();
+    assert!(report.is_success());
+    let batch = reader.get(report.target).unwrap();
+    assert_eq!(batch.rows.len(), 4);
+    assert_eq!(batch.histogram_samples(), 2);
+    assert!(batch
+        .rows
+        .iter()
+        .any(|row| row.value == MetricValue::CounterDelta { delta_value: 1 }));
+    assert!(batch
+        .rows
+        .iter()
+        .any(|row| row.value == MetricValue::GaugeSnapshot { current_value: 0 }));
+}
+
+#[test]
+fn operation_stripes_conserve_starts_during_concurrent_flushes() {
+    const THREADS: usize = 24;
+    const STARTS: usize = 1024;
+    let (recorder, control, reader) = setup(Config::default());
+    let rpc = recorder.operation("rpc", []).unwrap();
+    let barrier = Barrier::new(THREADS + 1);
+    thread::scope(|scope| {
+        for _ in 0..THREADS {
+            scope.spawn(|| {
+                barrier.wait();
+                for _ in 0..STARTS {
+                    drop(rpc.start());
+                }
+            });
+        }
+        barrier.wait();
+        for _ in 0..16 {
+            assert!(control.flush(WAIT).unwrap().is_success());
+        }
+    });
+    let report = control.shutdown(WAIT).unwrap();
+    assert!(report.is_success());
+    let mut starts = 0;
+    for batch in reader.after(None, usize::MAX).unwrap().snapshots {
+        for row in &batch.rows {
+            match row.value {
+                MetricValue::CounterDelta { delta_value } => starts += delta_value,
+                MetricValue::GaugeSnapshot { current_value } => {
+                    assert!((0..=THREADS as i64).contains(&current_value));
+                    if batch.id == report.target {
+                        assert_eq!(current_value, 0);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(starts, (THREADS * STARTS) as u64);
+    assert_eq!(histogram_totals(&reader).0, starts);
+}
+
+#[test]
+fn operation_durations_and_facade_histograms_keep_distinct_shards() {
+    let (recorder, control, reader) = setup(Config::default());
+    let read = recorder.operation("read", []).unwrap();
+    let latency = metrics::with_local_recorder(&recorder, || metrics::histogram!("latency"));
+    let write = recorder.operation("write", []).unwrap();
+    drop(read.start());
+    latency.record_many(10.0, 2);
+    for _ in 0..3 {
+        drop(write.start());
+    }
+    assert_eq!(control.diagnostics().active_shards, 3);
+    let report = control.shutdown(WAIT).unwrap();
+    assert!(report.is_success());
+    let batch = reader.get(report.target).unwrap();
+    for (name, expected) in [("read.duration", 1), ("latency", 2), ("write.duration", 3)] {
+        let row = batch.rows.iter().find(|row| row.name == name).unwrap();
+        assert!(
+            matches!(row.value, MetricValue::HistogramSummary { count, .. } if count == expected)
+        );
+    }
 }
