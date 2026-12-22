@@ -253,7 +253,8 @@ Invalid floating inputs and overflowing scalar updates are rejected, preserving
 the previous state. Histogram statistics that become invalid only during shard
 merging are dropped as one complete metric window, with explicit sample loss.
 `record_many` is an O(n) compatibility implementation. Compression runs under the
-shard lock; record calls do not have a constant-latency guarantee.
+producer's directory lock. Each recording thread uses a paged histogram index.
+The sampler visits only active shards and releases the lock every 32 swaps.
 
 Read `Control::diagnostics()` out of band. Alert on dropped samples/batches,
 registration or shard rejections, write failures, oldest collector backlog and
