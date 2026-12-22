@@ -87,6 +87,49 @@ fn canonical_registration_kind_separation_and_hostname() {
 }
 
 #[test]
+fn snapshot_capacity_counts_scalars_and_distinct_active_histograms() {
+    let (recorder, control, reader) = setup(Config::default());
+    let histograms = metrics::with_local_recorder(&recorder, || {
+        (0..257)
+            .map(|i| metrics::histogram!("latency", "uid" => i.to_string()))
+            .collect::<Vec<_>>()
+    });
+    let check = |rows, samples| {
+        let report = control.flush(WAIT).unwrap();
+        assert!(report.is_success());
+        let batch = reader.get(report.target).unwrap();
+        assert_eq!(batch.rows.len(), rows);
+        // Unused row capacity also counts toward queue and retention budgets.
+        assert_eq!(batch.rows.capacity(), rows);
+        assert_eq!(batch.histogram_samples(), samples);
+    };
+    check(0, 0);
+
+    // Two producers contribute to one series at the highest index.
+    let last = histograms.last().unwrap();
+    last.record(1.0);
+    thread::scope(|scope| {
+        scope.spawn(|| last.record(2.0));
+    });
+    check(1, 2);
+    check(0, 0);
+
+    metrics::with_local_recorder(&recorder, || {
+        metrics::counter!("requests").increment(1);
+        metrics::gauge!("active").set(2.0);
+    });
+    check(2, 0);
+    last.record(3.0);
+    check(3, 1);
+    for histogram in &histograms {
+        histogram.record(3.0);
+    }
+    check(histograms.len() + 2, histograms.len() as u64);
+    check(2, 0);
+    assert!(control.shutdown(WAIT).unwrap().is_success());
+}
+
+#[test]
 fn shared_handles_concurrent_collect_and_thread_exit_conserve_samples() {
     const THREADS: usize = 8;
     const PER_THREAD: usize = 4096;

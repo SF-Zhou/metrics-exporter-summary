@@ -191,6 +191,7 @@ fn collect(runtime: &Runtime, previous_finished: &mut Instant, losses: &mut Loss
     // Group directly by dense histogram index, preserving producer order.
     // Grow buckets outside the producer lock. Reuse one scratch vector.
     let mut windows: Vec<Vec<Accumulator>> = Vec::new();
+    let mut active_histograms = 0;
     let mut swapped = Vec::new();
     let mut retired = Vec::new();
     for producer in &producers {
@@ -201,12 +202,14 @@ fn collect(runtime: &Runtime, previous_finished: &mut Instant, losses: &mut Loss
             if index >= windows.len() {
                 windows.resize_with(index + 1, Vec::new);
             }
-            windows[index].push(state);
+            let shards = &mut windows[index];
+            active_histograms += usize::from(shards.is_empty());
+            shards.push(state);
         }
     }
     // Take the series snapshot after the producer scans so it covers even
     // histograms first registered on a live producer during this collection.
-    let series = {
+    let (series, scalar_count) = {
         let mut registry = shared.registry.lock();
         for (id, len) in retired {
             if registry.producers.remove(&id).is_some() {
@@ -216,13 +219,22 @@ fn collect(runtime: &Runtime, previous_finished: &mut Instant, losses: &mut Loss
                     .fetch_sub(len as u64, Ordering::Relaxed);
             }
         }
-        registry.series.values().cloned().collect::<Vec<_>>()
+        let scalar_count = registry.scalar_count();
+        let series = if scalar_count == 0 && active_histograms == 0 {
+            Vec::new()
+        } else {
+            registry.series.values().cloned().collect()
+        };
+        (series, scalar_count)
     };
     drop(producers);
-    let mut rows: Vec<Row> = Vec::with_capacity(series.len());
-    for series in &series {
-        if let Some(value) = series.scalar.sample() {
-            rows.push(series.row(value));
+    // Spare row capacity counts against queue and retention budgets.
+    let mut rows: Vec<Row> = Vec::with_capacity(scalar_count + active_histograms);
+    if scalar_count > 0 {
+        for series in &series {
+            if let Some(value) = series.scalar.sample() {
+                rows.push(series.row(value));
+            }
         }
     }
     if let Some(compressor) = &shared.compressor {
