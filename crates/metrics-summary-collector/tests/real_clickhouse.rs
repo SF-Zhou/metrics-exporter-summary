@@ -111,6 +111,94 @@ fn setup_database() -> Database {
 
 #[test]
 #[ignore = "requires METRICS_CLICKHOUSE_URL and disposable ClickHouse 26.8.6.5"]
+fn one_missing_label_does_not_discard_other_sources_in_a_full_group() {
+    use metrics_summary_protocol::Status;
+
+    let db = setup_database();
+    let timestamp: i64 = db
+        .query("SELECT toUnixTimestamp(now())")
+        .trim()
+        .parse()
+        .unwrap();
+    let make_batch = |labels| {
+        Batch::from(metrics_summary_core::BatchData {
+            model_version: MODEL_VERSION,
+            id: BatchId {
+                source_session_id: Uuid::new_v4(),
+                sequence: 1,
+            },
+            source: Source::new("mixed", "worker").unwrap(),
+            timestamp: timestamp * 1_000_000_000,
+            duration_ns: 1_000_000_000,
+            rows: vec![Row {
+                metric_id: 1,
+                name: "requests".into(),
+                labels,
+                unit: None,
+                value: MetricValue::CounterDelta { delta_value: 1 },
+            }],
+        })
+    };
+    let config = CollectorConfig {
+        group_max_delay_ms: 5_000,
+        retry_max_attempts: 1,
+        ..Default::default()
+    };
+    let good = config.group_max_batches - 1;
+    let collector = Collector::new(
+        config,
+        None,
+        vec![Box::new(
+            ClickHouseBatchWriter::new(db.config.clone()).unwrap(),
+        )],
+    )
+    .unwrap();
+    let first = make_batch(Default::default());
+    let bad = make_batch([("region".into(), "cn".into())].into());
+    let deadline = || Instant::now() + Duration::from_secs(15);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            for i in 0..good {
+                let batch = if i == 0 {
+                    first.clone()
+                } else {
+                    make_batch(Default::default())
+                };
+                assert_eq!(
+                    collector
+                        .submit(batch, AckPolicy::Enqueued, deadline())
+                        .await
+                        .status,
+                    Status::Ok as i32
+                );
+            }
+            // The final batch fills the group. Wait for both outcomes, including
+            // a stronger confirmation for one already accepted source.
+            let failed = collector
+                .submit(bad, AckPolicy::ClickHouseConfirmed, deadline())
+                .await;
+            assert_eq!(failed.status, Status::Unavailable as i32);
+            let confirmed = collector
+                .submit(first, AckPolicy::ClickHouseConfirmed, deadline())
+                .await;
+            assert_eq!(confirmed.status, Status::Ok as i32);
+            assert!(collector.shutdown(deadline()).await.drained);
+        });
+    let d = collector.diagnostics();
+    assert_eq!((d.inserted_groups, d.inserted_rows), (1, good as u64));
+    assert_eq!(d.clickhouse_confirmed_batches, good as u64);
+    assert_eq!(d.dropped_after_acceptance, 1);
+    assert_eq!(d.duplicate_requests, 1);
+    assert_eq!((d.retries, d.pending_batches, d.pending_bytes), (0, 0, 0));
+    let sql = format!("SELECT count() FROM {}.counters", db.config.database);
+    assert_eq!(db.query(&sql).trim(), good.to_string());
+}
+
+#[test]
+#[ignore = "requires METRICS_CLICKHOUSE_URL and disposable ClickHouse 26.8.6.5"]
 fn recorder_http_tcp_both_ack_policies_and_retry_identity_reach_real_clickhouse() {
     let database = setup_database();
     let collector = Collector::new(

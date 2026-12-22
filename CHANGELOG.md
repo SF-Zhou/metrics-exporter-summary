@@ -18,6 +18,12 @@ All seven crates in this workspace share a release version.
 - Embedded collectors can replace separate `serve_http` and `serve_tcp` calls
   with `Collector::serve(listener, shutdown)`.
 
+### Fixed
+
+- The collector isolates source batches with missing or mistyped ClickHouse
+  label columns before the first INSERT. Other batches in the group can still
+  reach storage. An uncertain previous write keeps the group together.
+
 ## 0.1.0-rc.1
 
 ### Upgrading from 0.1.0-alpha

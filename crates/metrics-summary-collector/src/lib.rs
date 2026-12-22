@@ -93,7 +93,7 @@ use foldhash::HashMap;
 use metrics_summary_core::{Batch, BatchId, CommitOutcome, ErrorKind, WriteError};
 use metrics_summary_protocol::{AckPolicy, ProtocolLimits, Status};
 use metrics_summary_sink_clickhouse::ClickHouseBatchWriter;
-pub use metrics_summary_sink_clickhouse::PreparedBatch;
+pub use metrics_summary_sink_clickhouse::{GroupWriteError, PreparedBatch};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 #[cfg(not(feature = "foldhash"))]
@@ -315,6 +315,19 @@ pub trait GroupWriter: Send + 'static {
         batches: &[PreparedBatch],
         deadline: Instant,
     ) -> Result<(), WriteError>;
+
+    /// Write a group, optionally identifying batches with incompatible labels.
+    /// Only report identities for permanent, pre-insertion failures with no
+    /// possible commit. For a partial rejection the collector may immediately
+    /// call [`Self::write_group`] on the remaining batches under the same deadline.
+    /// The default keeps custom writers' group-wide result.
+    fn write_group_detailed(
+        &mut self,
+        batches: &[PreparedBatch],
+        deadline: Instant,
+    ) -> Result<(), GroupWriteError> {
+        self.write_group(batches, deadline).map_err(Into::into)
+    }
 }
 impl GroupWriter for ClickHouseBatchWriter {
     fn validate_config(&self, config: &CollectorConfig) -> Result<(), ConfigError> {
@@ -338,6 +351,14 @@ impl GroupWriter for ClickHouseBatchWriter {
         deadline: Instant,
     ) -> Result<(), WriteError> {
         ClickHouseBatchWriter::write_prepared(self, batches, deadline)
+    }
+
+    fn write_group_detailed(
+        &mut self,
+        batches: &[PreparedBatch],
+        deadline: Instant,
+    ) -> Result<(), GroupWriteError> {
+        self.write_prepared_detailed(batches, deadline)
     }
 }
 #[derive(Clone, Debug)]
@@ -1007,7 +1028,7 @@ impl Collector {
 }
 fn worker(shared: &Arc<Shared>, writer: &mut dyn GroupWriter) {
     loop {
-        let (group, rows) = {
+        let (mut group, mut rows) = {
             let mut state = shared.state.lock().unwrap();
             while state.queue.is_empty() && !state.closing {
                 state = shared.wake.wait(state).unwrap();
@@ -1090,12 +1111,7 @@ fn worker(shared: &Arc<Shared>, writer: &mut dyn GroupWriter) {
         let mut unknown = false;
         let mut retrying = false;
         let completion = loop {
-            let deadline = shared
-                .state
-                .lock()
-                .unwrap()
-                .shutdown_deadline
-                .map_or(retry_until, |d| d.min(retry_until));
+            let deadline = limit_by_shutdown(shared, retry_until);
             if Instant::now() >= deadline {
                 let message = record_write_error(
                     shared,
@@ -1123,12 +1139,28 @@ fn worker(shared: &Arc<Shared>, writer: &mut dyn GroupWriter) {
                     .get()
                     .filter(|_| rows != 0)
                     .map(|m| m.write());
-                writer.write_group(
-                    &group,
-                    deadline.min(
-                        Instant::now() + Duration::from_millis(shared.config.db_write_timeout_ms),
-                    ),
-                )
+                let write_deadline = deadline
+                    .min(Instant::now() + Duration::from_millis(shared.config.db_write_timeout_ms));
+                let Err(failure) = writer.write_group_detailed(&group, write_deadline) else {
+                    return Ok(());
+                };
+                // Keep the original group after any uncertain commit. A
+                // failed schema preflight consumes no INSERT attempt.
+                if unknown {
+                    return Err(failure.error);
+                }
+                reject_incompatible(shared, &mut group, failure, retrying)?;
+                rows = group.iter().map(|item| item.batch().rows.len()).sum();
+                // Shutdown can shorten the write budget during schema I/O.
+                let remaining_deadline = limit_by_shutdown(shared, write_deadline);
+                if Instant::now() >= remaining_deadline {
+                    return Err(WriteError::new(
+                        ErrorKind::Timeout,
+                        CommitOutcome::NotCommitted,
+                        "collector write budget exhausted after schema preflight",
+                    ));
+                }
+                writer.write_group(&group, remaining_deadline)
             }));
             let result = match result {
                 Ok(result) => result,
@@ -1192,43 +1224,93 @@ fn worker(shared: &Arc<Shared>, writer: &mut dyn GroupWriter) {
                 }
             }
         };
-        if retrying {
-            shared
-                .counters
-                .retrying_batches
-                .fetch_sub(group.len() as u64, Ordering::Relaxed);
-            shared.counters.retrying_bytes.fetch_sub(
-                group.iter().map(|a| a.retained_bytes() as u64).sum(),
-                Ordering::Relaxed,
-            );
-        }
-        let success = matches!(completion, Completion::Written);
-        if success {
+        if matches!(completion, Completion::Written) {
             shared.counters.groups.fetch_add(1, Ordering::Relaxed);
             shared
                 .counters
                 .rows
                 .fetch_add(rows as u64, Ordering::Relaxed);
         }
-        let mut state = shared.state.lock().unwrap();
-        if success {
-            state.last_confirmed_unix_ms = Some(unix_ms());
-        }
-        for accepted in &group {
-            state.pending_batches -= 1;
-            state.pending_bytes -= accepted.retained_bytes();
-            state.oldest_pending.remove(&accepted.batch().id);
-            state
-                .dedup
-                .finish(accepted.batch().id, completion.clone(), Instant::now());
-            if success {
-                shared.counters.written.fetch_add(1, Ordering::Relaxed);
-            } else {
-                shared.counters.dropped.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        shared.wake.notify_all();
+        finish_group(shared, &group, completion, retrying);
     }
+}
+
+// Success leaves a nonempty group that can still be written together.
+fn reject_incompatible(
+    shared: &Shared,
+    group: &mut Vec<PreparedBatch>,
+    failure: GroupWriteError,
+    retrying: bool,
+) -> Result<(), WriteError> {
+    let GroupWriteError {
+        error,
+        incompatible_batches,
+    } = failure;
+    if error.outcome != CommitOutcome::NotCommitted
+        || error.kind != ErrorKind::Permanent
+        || incompatible_batches.is_empty()
+        || incompatible_batches.len() >= group.len()
+    {
+        return Err(error);
+    }
+    let rejected: Vec<_> = group
+        .extract_if(.., |item| incompatible_batches.contains(&item.batch().id))
+        .collect();
+    if rejected.is_empty() {
+        return Err(error);
+    }
+    let message = record_write_error(shared, &error);
+    finish_group(
+        shared,
+        &rejected,
+        Completion::Dropped {
+            unknown: false,
+            message,
+        },
+        retrying,
+    );
+    Ok(())
+}
+
+fn limit_by_shutdown(shared: &Shared, deadline: Instant) -> Instant {
+    shared
+        .state
+        .lock()
+        .unwrap()
+        .shutdown_deadline
+        .map_or(deadline, |d| d.min(deadline))
+}
+
+fn finish_group(shared: &Shared, group: &[PreparedBatch], completion: Completion, retrying: bool) {
+    if retrying {
+        shared
+            .counters
+            .retrying_batches
+            .fetch_sub(group.len() as u64, Ordering::Relaxed);
+        shared.counters.retrying_bytes.fetch_sub(
+            group.iter().map(|a| a.retained_bytes() as u64).sum(),
+            Ordering::Relaxed,
+        );
+    }
+    let success = matches!(completion, Completion::Written);
+    let mut state = shared.state.lock().unwrap();
+    if success {
+        state.last_confirmed_unix_ms = Some(unix_ms());
+    }
+    for accepted in group {
+        state.pending_batches -= 1;
+        state.pending_bytes -= accepted.retained_bytes();
+        state.oldest_pending.remove(&accepted.batch().id);
+        state
+            .dedup
+            .finish(accepted.batch().id, completion.clone(), Instant::now());
+        if success {
+            shared.counters.written.fetch_add(1, Ordering::Relaxed);
+        } else {
+            shared.counters.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    shared.wake.notify_all();
 }
 
 #[cfg(test)]

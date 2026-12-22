@@ -570,6 +570,147 @@ async fn retry_exhaustion_and_shutdown_timeout_report_accepted_data() {
     until(|| collector.diagnostics().pending_batches == 0).await;
 }
 #[tokio::test]
+async fn isolate_label_failures_after_metadata_retry_but_never_after_an_unknown_commit() {
+    struct FailThenReject {
+        calls: Arc<AtomicUsize>,
+        first: CommitOutcome,
+    }
+    impl GroupWriter for FailThenReject {
+        fn write_group_detailed(
+            &mut self,
+            group: &[PreparedBatch],
+            _: Instant,
+        ) -> Result<(), GroupWriteError> {
+            assert_eq!(group.len(), 2);
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(WriteError::new(ErrorKind::Retryable, self.first, "temporary").into());
+            }
+            Err(GroupWriteError {
+                error: WriteError::new(
+                    ErrorKind::Permanent,
+                    CommitOutcome::NotCommitted,
+                    "invalid label",
+                ),
+                incompatible_batches: BTreeSet::from([group[1].batch().id]),
+            })
+        }
+
+        fn write_group(&mut self, group: &[PreparedBatch], _: Instant) -> Result<(), WriteError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(group.len(), 1);
+            assert_eq!(group[0].batch().id.sequence, 1);
+            Ok(())
+        }
+    }
+
+    for first in [CommitOutcome::NotCommitted, CommitOutcome::Unknown] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let collector = Collector::new(
+            CollectorConfig {
+                group_max_batches: 2,
+                group_max_delay_ms: 2_000,
+                ..config()
+            },
+            None,
+            vec![Box::new(FailThenReject {
+                calls: calls.clone(),
+                first,
+            })],
+        )
+        .unwrap();
+        let (good, bad) = tokio::join!(
+            biased;
+            collector.submit(batch(1), AckPolicy::ClickHouseConfirmed, deadline()),
+            collector.submit(batch(2), AckPolicy::ClickHouseConfirmed, deadline()),
+        );
+        assert!(collector.shutdown(deadline()).await.drained);
+        let d = collector.diagnostics();
+        assert_eq!(d.retries, 1);
+        assert_eq!((d.pending_batches, d.pending_bytes), (0, 0));
+        assert_eq!((d.retrying_batches, d.retrying_bytes), (0, 0));
+        if first == CommitOutcome::Unknown {
+            assert_eq!(
+                (good.status, bad.status),
+                (Status::Unknown as i32, Status::Unknown as i32)
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+            assert_eq!(d.dropped_after_acceptance, 2);
+            assert_eq!(d.inserted_groups, 0);
+        } else {
+            assert_eq!(
+                (good.status, bad.status),
+                (Status::Ok as i32, Status::Unavailable as i32)
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 3);
+            assert_eq!(d.dropped_after_acceptance, 1);
+            assert_eq!((d.inserted_groups, d.inserted_rows), (1, 1));
+        }
+    }
+}
+
+#[tokio::test]
+async fn shutdown_during_schema_preflight_prevents_a_late_insert() {
+    struct PausedPreflight {
+        ready: Option<oneshot::Sender<()>>,
+        resume: std::sync::mpsc::Receiver<()>,
+    }
+    impl GroupWriter for PausedPreflight {
+        fn write_group_detailed(
+            &mut self,
+            group: &[PreparedBatch],
+            _: Instant,
+        ) -> Result<(), GroupWriteError> {
+            self.ready.take().unwrap().send(()).unwrap();
+            self.resume.recv_timeout(Duration::from_secs(3)).unwrap();
+            Err(GroupWriteError {
+                error: WriteError::new(
+                    ErrorKind::Permanent,
+                    CommitOutcome::NotCommitted,
+                    "invalid label",
+                ),
+                incompatible_batches: BTreeSet::from([group[0].batch().id]),
+            })
+        }
+        fn write_group(&mut self, _: &[PreparedBatch], _: Instant) -> Result<(), WriteError> {
+            // Any call would report a successful write after shutdown.
+            Ok(())
+        }
+    }
+    let (ready, started) = oneshot::channel();
+    let (resume, paused) = std::sync::mpsc::channel();
+    let collector = Collector::new(
+        CollectorConfig {
+            group_max_batches: 2,
+            group_max_delay_ms: 2_000,
+            ..config()
+        },
+        None,
+        vec![Box::new(PausedPreflight {
+            ready: Some(ready),
+            resume: paused,
+        })],
+    )
+    .unwrap();
+    for i in 1..=2 {
+        let ack = collector
+            .submit(batch(i), AckPolicy::Enqueued, deadline())
+            .await;
+        assert_eq!(ack.status, Status::Ok as i32);
+    }
+    tokio::time::timeout(Duration::from_secs(3), started)
+        .await
+        .unwrap()
+        .unwrap();
+    collector.shutdown(Instant::now()).await;
+    resume.send(()).unwrap();
+    until(|| collector.diagnostics().pending_batches == 0).await;
+    let d = collector.diagnostics();
+    assert_eq!(d.clickhouse_confirmed_batches, 0);
+    assert_eq!(d.dropped_after_acceptance, 2);
+    assert_eq!(d.last_write_error.unwrap().kind, ErrorKind::Timeout);
+}
+
+#[tokio::test]
 async fn multi_source_group_preserves_rows_and_low_traffic_age_flushes() {
     let record = Arc::new(Record::default());
     let mut cfg = config();

@@ -526,6 +526,52 @@ fn later_label_refreshes_missing_metadata_once_and_then_uses_the_cache() {
 }
 
 #[test]
+fn detailed_preflight_isolates_whole_batches_by_table_in_one_schema_read() {
+    let metadata = schema(&[
+        ("counters", "region", "String"),
+        ("distributions", "region", "UInt64"),
+    ]);
+    let (endpoint, rx, server) = mock(vec![
+        Reply::error(200, &metadata),
+        Reply::success(),
+        Reply::success(),
+    ]);
+    let mut writer = writer(endpoint);
+    let prepare = |row: usize, name: &str| {
+        let mut data = (*batch()).clone().into_data();
+        data.rows[row].labels = [(name.into(), "value".into())].into();
+        PreparedBatch::new(
+            Arc::new(data.into()),
+            &Default::default(),
+            usize::MAX,
+            deadline(),
+        )
+        .unwrap()
+    };
+    let group = [
+        prepare(0, "region"), // wrong type on distributions
+        prepare(1, "region"), // valid on counters
+        prepare(2, "missing"),
+    ];
+    let failure = writer
+        .write_prepared_detailed(&group, deadline())
+        .unwrap_err();
+    assert_eq!(failure.error.kind, ErrorKind::Permanent);
+    assert_eq!(failure.error.outcome, CommitOutcome::NotCommitted);
+    assert_eq!(
+        failure.incompatible_batches,
+        BTreeSet::from([group[0].batch().id, group[2].batch().id])
+    );
+    writer.write_prepared(&group[1..2], deadline()).unwrap();
+    server.join().unwrap();
+    let requests: Vec<_> = rx.try_iter().collect();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[0].query["query"].starts_with("SELECT"));
+    assert_eq!(json_rows(&requests[1]).len(), 2);
+    assert_eq!(json_rows(&requests[2]).len(), 1);
+}
+
+#[test]
 fn missing_or_non_string_label_columns_reject_both_tables_before_insertion() {
     for extra in [
         vec![],
