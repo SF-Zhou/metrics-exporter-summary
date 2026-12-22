@@ -14,6 +14,13 @@ tracked; generate it locally, then keep that same resolution for all checks and
 the publish command. Retain a copy with the release artifacts so dependency
 versions can be reproduced later.
 
+The tag workflow generates its own lockfile and uses it for the workspace tests,
+publication dry run and publication. Download the `workspace-lock-<tag>-<attempt>`
+artifact from the release workflow run and keep it with the release records.
+To reproduce that dependency set, put the archived `Cargo.lock` in the workspace
+root at the tagged commit and skip the generation command below. A fresh CI or
+Docker build may resolve different versions.
+
 ```sh
 cargo +1.100.0 generate-lockfile
 cargo fmt --all -- --check

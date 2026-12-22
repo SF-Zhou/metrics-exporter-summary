@@ -40,6 +40,16 @@ jobs:
       - name: Resolve dependencies for this release
         run: cargo +stable generate-lockfile
 
+      - name: Test the release dependency set
+        run: cargo +stable test --workspace --all-features --locked
+
+      - name: Archive the release lockfile
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: workspace-lock-${{ github.ref_name }}-${{ github.run_attempt }}
+          path: Cargo.lock
+          if-no-files-found: error
+
       - name: Verify workspace publication
         run: cargo +stable publish --workspace --all-features --locked --registry crates-io --dry-run
 
