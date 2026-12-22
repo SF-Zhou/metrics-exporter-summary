@@ -2,7 +2,7 @@
 
 All seven crates in this workspace share a release version.
 
-## Unreleased
+## 0.1.0-rc.2
 
 ### Upgrading from 0.1.0-rc.1
 
@@ -14,15 +14,36 @@ All seven crates in this workspace share a release version.
 - Remove `http` and `tcp` from Cargo features for `metrics-summary-collector`
   and `metrics-summary-sink-remote`. HTTP and TCP remain available even
   with `--no-default-features`. Review access to the shared port if you
-  previously exposed a single protocol.
-- Embedded collectors can replace separate `serve_http` and `serve_tcp` calls
-  with `Collector::serve(listener, shutdown)`.
+  previously exposed a single protocol. The shared port also serves the
+  public HTTP probes `/healthz` and `/readyz`.
+- In embedded collectors, replace `serve_http` and `serve_tcp` with
+  `Collector::serve(listener, shutdown)`. Both protocols share the configured
+  connection and request limits.
+- Match both `Endpoint::Http` and `Endpoint::Tcp` in remote clients. If you
+  previously built with TCP alone, use `RemoteConfig::new(endpoint)` or add
+  `tls_ca_pem: None` to complete struct literals.
+
+The minimum Rust version remains 1.100. The supplied ClickHouse tables and
+MessagePack wire version 1 are unchanged.
 
 ### Fixed
 
 - The collector isolates source batches with missing or mistyped ClickHouse
   label columns before the first INSERT. Other batches in the group can still
   reach storage. An uncertain previous write keeps the group together.
+- A collector writer waiting to retry can no longer consume the notification
+  for a newly filled group. Recorder retries now include the source session
+  in their jitter and stay staggered at the backoff cap.
+
+### Performance
+
+- The sampler reserves rows for scalars and active histograms. Idle histogram
+  series no longer consume spare row capacity in retained snapshots.
+- Decoding row labels skips the intermediate tree map. The new
+  `Labels::try_from(Vec<(String, String)>)` accepts unordered pairs and
+  rejects duplicate keys.
+- Framed TCP avoids redundant socket timeout updates while preserving the
+  total deadline across partial reads and writes.
 
 ## 0.1.0-rc.1
 
