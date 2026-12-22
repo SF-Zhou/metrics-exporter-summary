@@ -19,6 +19,7 @@ The workspace contains seven crates:
 | `metrics-summary-collector` | Authenticated bounded ingestion, grouping and database writes | [docs.rs](https://docs.rs/metrics-summary-collector) |
 
 [DESIGN.md](DESIGN.md) describes the behavioral contract and deployment limits.
+See the [changelog](CHANGELOG.md) for release highlights and upgrade instructions.
 Rust 1.100 or newer is required. `Cargo.lock` is generated locally and is not
 tracked. Generate it before using `--locked`; subsequent commands then reuse
 that resolution. Retain the generated lockfile with build or benchmark artifacts

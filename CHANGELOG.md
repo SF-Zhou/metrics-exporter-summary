@@ -1,0 +1,75 @@
+# Changelog
+
+All seven crates in this workspace share a release version.
+
+## 0.1.0-rc.1
+
+### Upgrading from 0.1.0-alpha
+
+- **Rust 1.100 or newer is required**, up from 1.95.
+- The recorder now implements `metrics` 0.25. Use
+  `metrics_exporter_summary::metrics` or update direct dependencies to 0.25.
+  The 0.24 and 0.25 facades use separate global recorders.
+- **Automatic collection now defaults to one second**, down from ten.
+  Set `Config::collect_interval` to `Some(Duration::from_secs(10))` to keep
+  the old frequency. Windows align to multiples of the interval since the
+  Unix epoch. The first window can be short, missed boundaries are skipped,
+  and a manual flush leaves the next boundary in place.
+- Construct immutable batches with `Batch::from(BatchData { ... })` and recover
+  the editable payload with `Batch::into_data()`. Convert row names to `Arc<str>`
+  and label maps to `Labels` with `.into()`. The `effective_labels()` helper
+  now accepts `&Labels` and returns `Labels` on success.
+- Add `compression_blocks: 0` to exhaustive recorder `Config` literals to keep
+  inline histogram compression.
+- Update custom collector implementations of `GroupWriter::write_group()` to
+  take `&[PreparedBatch]`. Call `PreparedBatch::batch()` to access the original
+  batch. Cached ClickHouse payloads count toward `max_pending_bytes`.
+
+HTTP and TCP retain MessagePack wire version 1. The supplied ClickHouse table
+definitions are unchanged.
+
+### Added
+
+- `SummaryRecorder::operation()` binds a counter, an in-flight gauge and a
+  duration histogram together. Dropping the guard records elapsed nanoseconds,
+  including on cancellation. Use `bind_group()` for other fixed groups.
+- `FlushReport::target_succeeded` reports the outcome of the requested window.
+  `is_success()` still covers all windows through that target.
+- A positive `Config::compression_blocks` enables bounded background histogram
+  compression. If the pool is exhausted, recording falls back to inline work.
+  Track these events with `DiagnosticsSnapshot::compression_fallbacks`.
+- The collector can export its own request, backlog and write metrics directly
+  to ClickHouse. The `self-metrics` feature is included by default. Enable it
+  at runtime with `enabled = true` under `[self_metrics]` in the
+  [collector configuration](deploy/collector/README.md#collector-self-monitoring).
+
+### Performance
+
+- A sharded handle cache avoids allocations on repeated facade lookups for
+  registered keys. Common counter and gauge updates use atomic operations.
+  Histogram recording batches accounting work in `record_many()`.
+- Immutable batches share sorted labels and reuse successful validation under
+  identical limits. Strictly increasing metric IDs skip the duplicate ID set.
+- Remote retries can reuse encoded bytes for the same immutable batch.
+  ClickHouse writes can reuse prepared rows and look up label columns by
+  borrowed name. The collector evicts completed batches in completion order.
+
+### Hashing and trusted inputs
+
+The local recorder always uses foldhash for its registry and sampled batches.
+Normalize external input before using it in metric names or labels.
+The default `foldhash` feature also speeds up general validation and collector
+batch ID lookups for trusted senders. For untrusted senders, use the standard
+library hasher for ingestion while keeping HTTP, TCP and self-monitoring.
+
+```sh
+cargo build --release -p metrics-summary-collector --no-default-features --features http,tcp,self-metrics
+```
+
+Cargo combines features across dependencies. Library users should disable
+`metrics-summary-core/foldhash` on every dependency path.
+
+## [0.1.0-alpha](https://crates.io/crates/metrics-exporter-summary/0.1.0-alpha) (2026-10-08)
+
+Initial release of the thread-sharded recorder, shared batch model, memory and
+ClickHouse sinks, MessagePack protocol, remote sink and HTTP/TCP collector.
