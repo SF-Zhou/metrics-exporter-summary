@@ -14,18 +14,16 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["http", "foldhash"]
-foldhash = ["metrics-summary-protocol?/foldhash"]
-http = ["dep:bytes", "dep:metrics-summary-core", "dep:metrics-summary-protocol", "dep:thiserror", "dep:reqwest", "dep:url"]
-tcp = ["dep:bytes", "dep:metrics-summary-core", "dep:metrics-summary-protocol", "dep:thiserror"]
+default = ["foldhash"]
+foldhash = ["metrics-summary-protocol/foldhash"]
 
 [dependencies]
-bytes = { workspace = true, optional = true }
-metrics-summary-core = { workspace = true, optional = true }
-metrics-summary-protocol = { workspace = true, optional = true }
-reqwest = { workspace = true, optional = true }
-url = { workspace = true, optional = true }
-thiserror = { workspace = true, optional = true }
+bytes.workspace = true
+metrics-summary-core.workspace = true
+metrics-summary-protocol.workspace = true
+reqwest.workspace = true
+url.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true
@@ -33,7 +31,3 @@ workspace = true
 [dev-dependencies]
 metrics-exporter-summary.workspace = true
 uuid.workspace = true
-
-[[example]]
-name = "remote"
-required-features = ["http"]

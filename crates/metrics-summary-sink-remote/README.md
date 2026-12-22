@@ -5,6 +5,11 @@ HTTP and TCP summary clients with explicit collector admission or ClickHouse con
 Part of the metrics-exporter-summary workspace. Every batch includes a nonempty
 hostname, application, instance and a stable source session identity.
 
+The collector accepts both protocols on the same port. Set
+`METRICS_COLLECTOR_URL` to `http://127.0.0.1:9091/v1/batches` or
+`tcp://127.0.0.1:9091` when running the remote example. Both clients are
+available even when `default-features = false` disables `foldhash`.
+
 Requests and acknowledgments use MessagePack on both transports. HTTP ingestion
 uses `POST /v1/batches` with `Content-Type: application/msgpack`; TCP uses the
 `MXS1` handshake and big-endian length-prefixed MessagePack frames. Encoded byte

@@ -1,4 +1,4 @@
-#![cfg(all(feature = "http", unix))]
+#![cfg(unix)]
 use metrics_summary_core::{Batch, BatchId, Source};
 use metrics_summary_protocol::{decode_ack, encode_request, AckPolicy, ProtocolLimits, Status};
 use std::{collections::BTreeMap, net::TcpListener, time::Duration};
@@ -11,7 +11,7 @@ fn launch(address: std::net::SocketAddr) -> Process {
     Process::launch(
         &format!(
             r#"
-            http_listen = "{address}"
+            listen = "{address}"
             shutdown_timeout_ms = 3000
             [collector]
             group_max_delay_ms = 5000
@@ -130,7 +130,7 @@ async fn stalled_self_metrics_sink_allows_admission_and_clean_shutdown() {
     let mut process = Process::launch(
         &format!(
             r#"
-            http_listen = "{address}"
+            listen = "{address}"
             shutdown_timeout_ms = 3000
             [self_metrics]
             enabled = true

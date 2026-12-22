@@ -1,9 +1,12 @@
 use super::*;
-#[cfg(any(feature = "http", feature = "tcp"))]
-use metrics_summary_core::Sink;
-use metrics_summary_core::{ErrorKind, MetricValue, Row, Source};
+use metrics_summary_core::{ErrorKind, MetricValue, Row, Sink, Source};
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicUsize;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::oneshot,
+};
 use uuid::Uuid;
 fn batch(sequence: u64) -> Batch {
     Batch::from(metrics_summary_core::BatchData {
@@ -534,7 +537,44 @@ async fn multi_source_group_preserves_rows_and_low_traffic_age_flushes() {
     assert_eq!(&*groups[0][1], &b);
     collector.shutdown(deadline()).await;
 }
-#[cfg(feature = "http")]
+
+struct TestServer {
+    address: std::net::SocketAddr,
+    stop: oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl TestServer {
+    async fn start(collector: &Collector, bind: &str) -> Self {
+        let listener = TcpListener::bind(bind).await.unwrap();
+        // Connect locally even when testing a wildcard bind.
+        let address = ([127, 0, 0, 1], listener.local_addr().unwrap().port()).into();
+        let (stop, stopped) = oneshot::channel();
+        let collector = collector.clone();
+        let task = tokio::spawn(async move {
+            collector
+                .serve(listener, async {
+                    let _ = stopped.await;
+                })
+                .await
+                .unwrap();
+        });
+        Self {
+            address,
+            stop,
+            task,
+        }
+    }
+
+    async fn stop(self) {
+        self.stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), self.task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn http_wildcard_bind_auth_limits_roundtrip_and_hostname() {
     use metrics_summary_sink_remote::{Endpoint, RemoteConfig, RemoteSink};
@@ -542,19 +582,8 @@ async fn http_wildcard_bind_auth_limits_roundtrip_and_hostname() {
     let mut cfg = config();
     cfg.max_encoded_bytes = 4096;
     let collector = setup(cfg, record.clone());
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
-    // Connect locally while exercising a listener bound to every IPv4 interface.
-    let address =
-        std::net::SocketAddr::from(([127, 0, 0, 1], listener.local_addr().unwrap().port()));
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let c = collector.clone();
-    let server = tokio::spawn(async move {
-        c.serve_http(listener, async {
-            let _ = rx.await;
-        })
-        .await
-        .unwrap()
-    });
+    let server = TestServer::start(&collector, "0.0.0.0:0").await;
+    let address = server.address;
     let url = format!("http://{address}/v1/batches");
     let client = reqwest::Client::new();
     assert_eq!(
@@ -667,32 +696,18 @@ async fn http_wildcard_bind_auth_limits_roundtrip_and_hostname() {
         record.groups.lock().unwrap()[0][0].source.hostname,
         "machine-42"
     );
-    tx.send(()).unwrap();
-    server.await.unwrap();
+    server.stop().await;
     assert!(collector.shutdown(deadline()).await.drained);
 }
-#[cfg(feature = "tcp")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tcp_wildcard_bind_half_frame_reconnect_auth_and_large_values_roundtrip() {
     use metrics_summary_sink_remote::{Endpoint, RemoteConfig, RemoteSink};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let record = Arc::new(Record::default());
     let collector = setup(config(), record.clone());
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
-    // Connect locally while exercising a listener bound to every IPv4 interface.
-    let address =
-        std::net::SocketAddr::from(([127, 0, 0, 1], listener.local_addr().unwrap().port()));
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let c = collector.clone();
-    let server = tokio::spawn(async move {
-        c.serve_tcp(listener, async {
-            let _ = rx.await;
-        })
-        .await
-        .unwrap()
-    });
+    let server = TestServer::start(&collector, "0.0.0.0:0").await;
+    let address = server.address;
     let mut magic = [0; 4];
-    let mut unauthorized = tokio::net::TcpStream::connect(address).await.unwrap();
+    let mut unauthorized = TcpStream::connect(address).await.unwrap();
     unauthorized.write_all(b"MXS1\0\x05wrong").await.unwrap();
     tokio::time::timeout(Duration::from_secs(2), unauthorized.read_exact(&mut magic))
         .await
@@ -701,13 +716,13 @@ async fn tcp_wildcard_bind_half_frame_reconnect_auth_and_large_values_roundtrip(
     assert_eq!(&magic, b"NOPE");
     drop(unauthorized);
     assert_eq!(collector.diagnostics().rejected_requests, 0);
-    let mut oversized = tokio::net::TcpStream::connect(address).await.unwrap();
+    let mut oversized = TcpStream::connect(address).await.unwrap();
     oversized.write_all(b"MXS1\0\x06secret").await.unwrap();
     oversized.read_exact(&mut magic).await.unwrap();
     oversized.write_u32(u32::MAX).await.unwrap();
     until(|| collector.diagnostics().rejected_requests == 1).await;
     drop(oversized);
-    let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+    let mut socket = TcpStream::connect(address).await.unwrap();
     socket.write_all(b"MXS1\0\x06secret").await.unwrap();
     socket.read_exact(&mut magic).await.unwrap();
     assert_eq!(&magic, b"MXS1");
@@ -715,7 +730,7 @@ async fn tcp_wildcard_bind_half_frame_reconnect_auth_and_large_values_roundtrip(
     socket.write_all(&[1, 2, 3]).await.unwrap();
     drop(socket);
     until(|| collector.diagnostics().rejected_requests == 2).await;
-    let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+    let mut socket = TcpStream::connect(address).await.unwrap();
     socket.write_all(b"MXS1\0\x06secret").await.unwrap();
     socket.read_exact(&mut magic).await.unwrap();
     assert_eq!(&magic, b"MXS1");
@@ -763,12 +778,10 @@ async fn tcp_wildcard_bind_half_frame_reconnect_auth_and_large_values_roundtrip(
     .unwrap();
     assert_eq!(collector.diagnostics().accepted_batches, 1);
     assert_eq!(&*record.groups.lock().unwrap()[0][0], &expect);
-    tx.send(()).unwrap();
-    server.await.unwrap();
+    server.stop().await;
     assert!(collector.shutdown(deadline()).await.drained);
 }
 
-#[cfg(any(feature = "http", feature = "tcp"))]
 async fn recorder_near_retained_limit_reaches_collector(use_tcp: bool) {
     use metrics_exporter_summary::{metrics, Builder, Config};
     use metrics_summary_sink_remote::{Endpoint, RemoteConfig, RemoteSink};
@@ -776,41 +789,13 @@ async fn recorder_near_retained_limit_reaches_collector(use_tcp: bool) {
     const ROWS: usize = 10_000;
     let record = Arc::new(Record::default());
     let collector = setup(config(), record.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let c = collector.clone();
-    let server = tokio::spawn(async move {
-        let shutdown = async {
-            let _ = rx.await;
-        };
-        if use_tcp {
-            #[cfg(feature = "tcp")]
-            c.serve_tcp(listener, shutdown).await.unwrap();
-            #[cfg(not(feature = "tcp"))]
-            unreachable!();
-        } else {
-            #[cfg(feature = "http")]
-            c.serve_http(listener, shutdown).await.unwrap();
-            #[cfg(not(feature = "http"))]
-            unreachable!();
-        }
-    });
+    let server = TestServer::start(&collector, "127.0.0.1:0").await;
+    let address = server.address;
     tokio::task::spawn_blocking(move || {
         let endpoint = if use_tcp {
-            #[cfg(feature = "tcp")]
-            {
-                Endpoint::Tcp(address)
-            }
-            #[cfg(not(feature = "tcp"))]
-            unreachable!()
+            Endpoint::Tcp(address)
         } else {
-            #[cfg(feature = "http")]
-            {
-                Endpoint::Http(format!("http://{address}/v1/batches"))
-            }
-            #[cfg(not(feature = "http"))]
-            unreachable!()
+            Endpoint::Http(format!("http://{address}/v1/batches"))
         };
         let mut remote = RemoteConfig::new(endpoint);
         remote.bearer_token = Some("secret".into());
@@ -874,18 +859,15 @@ async fn recorder_near_retained_limit_reaches_collector(use_tcp: bool) {
         }
     }
     assert_eq!(collector.diagnostics().clickhouse_confirmed_batches, 1);
-    tx.send(()).unwrap();
-    server.await.unwrap();
+    server.stop().await;
     assert!(collector.shutdown(deadline()).await.drained);
 }
 
-#[cfg(feature = "http")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn http_recorder_near_default_retained_limit_roundtrips() {
     recorder_near_retained_limit_reaches_collector(false).await;
 }
 
-#[cfg(feature = "tcp")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tcp_recorder_near_default_retained_limit_roundtrips() {
     recorder_near_retained_limit_reaches_collector(true).await;
@@ -998,39 +980,82 @@ fn extreme_resource_configuration_is_rejected_before_semaphore_construction() {
     }
 }
 
-#[cfg(all(feature = "http", feature = "tcp"))]
+#[tokio::test]
+async fn fragmented_tcp_prefix_and_token_do_not_block_other_connections() {
+    let mut cfg = config();
+    cfg.max_connections = 2;
+    let collector = setup(cfg, Arc::new(Record::default()));
+    let server = TestServer::start(&collector, "127.0.0.1:0").await;
+    let mut tcp = TcpStream::connect(server.address).await.unwrap();
+    tcp.write_all(b"M").await.unwrap();
+    until(|| collector.shared().connections.available_permits() == 1).await;
+
+    // One task waits for the rest of the magic while a second one progresses.
+    let mut http = TcpStream::connect(server.address).await.unwrap();
+    http.write_all(b"GE").await.unwrap();
+    until(|| collector.shared().connections.available_permits() == 0).await;
+    http.write_all(b"T /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut response = String::new();
+    http.read_to_string(&mut response).await.unwrap();
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+
+    for chunk in [b"XS".as_slice(), b"1\0\x06sec", b"ret"] {
+        tcp.write_all(chunk).await.unwrap();
+        tokio::task::yield_now().await;
+    }
+    let mut reply = [0; 4];
+    tcp.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"MXS1");
+    server.stop().await;
+    assert!(collector.shutdown(deadline()).await.drained);
+}
+
+#[tokio::test]
+async fn partial_handshakes_release_capacity_on_timeout_and_shutdown() {
+    let mut cfg = config();
+    cfg.max_connections = 1;
+    cfg.request_timeout_ms = 100;
+    let collector = setup(cfg, Arc::new(Record::default()));
+    let server = TestServer::start(&collector, "127.0.0.1:0").await;
+    let mut stalled = TcpStream::connect(server.address).await.unwrap();
+    stalled.write_all(b"MX").await.unwrap();
+    let eof = tokio::time::timeout(Duration::from_secs(3), stalled.read_u8())
+        .await
+        .unwrap();
+    assert_eq!(eof.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+    until(|| collector.shared().connections.available_permits() == 1).await;
+    server.stop().await;
+    assert!(collector.shutdown(deadline()).await.drained);
+
+    let mut cfg = config();
+    cfg.max_connections = 2;
+    cfg.request_timeout_ms = 30_000;
+    let collector = setup(cfg, Arc::new(Record::default()));
+    let server = TestServer::start(&collector, "127.0.0.1:0").await;
+    let mut prefix = TcpStream::connect(server.address).await.unwrap();
+    prefix.write_all(b"M").await.unwrap();
+    let mut token = TcpStream::connect(server.address).await.unwrap();
+    token.write_all(b"MXS1\0\x06sec").await.unwrap();
+    until(|| collector.shared().connections.available_permits() == 0).await;
+    server.stop().await;
+    assert_eq!(collector.shared().connections.available_permits(), 2);
+    assert!(collector.shutdown(deadline()).await.drained);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn completed_http_and_tcp_connections_release_the_single_shared_slot() {
     use metrics_summary_sink_remote::{Endpoint, RemoteConfig, RemoteSink};
     let mut cfg = config();
     cfg.max_connections = 1;
     let collector = setup(cfg, Arc::new(Record::default()));
-    let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let http_address = http.local_addr().unwrap();
-    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let tcp_address = tcp.local_addr().unwrap();
-    let (http_tx, http_rx) = tokio::sync::oneshot::channel();
-    let (tcp_tx, tcp_rx) = tokio::sync::oneshot::channel();
-    let c = collector.clone();
-    let http_server = tokio::spawn(async move {
-        c.serve_http(http, async {
-            let _ = http_rx.await;
-        })
-        .await
-        .unwrap()
-    });
-    let c = collector.clone();
-    let tcp_server = tokio::spawn(async move {
-        c.serve_tcp(tcp, async {
-            let _ = tcp_rx.await;
-        })
-        .await
-        .unwrap()
-    });
+    let server = TestServer::start(&collector, "127.0.0.1:0").await;
+    let address = server.address;
     let client = reqwest::Client::new();
     for _ in 0..32 {
         let response = client
-            .get(format!("http://{http_address}/healthz"))
+            .get(format!("http://{address}/healthz"))
             .header("connection", "close")
             .send()
             .await
@@ -1041,7 +1066,7 @@ async fn completed_http_and_tcp_connections_release_the_single_shared_slot() {
     until(|| collector.shared().connections.available_permits() == 1).await;
     tokio::task::spawn_blocking(move || {
         for sequence in 1..=32 {
-            let mut cfg = RemoteConfig::new(Endpoint::Tcp(tcp_address));
+            let mut cfg = RemoteConfig::new(Endpoint::Tcp(address));
             cfg.bearer_token = Some("secret".into());
             let mut sink = RemoteSink::new(cfg).unwrap();
             sink.write(Arc::new(batch(sequence)), deadline()).unwrap();
@@ -1051,10 +1076,7 @@ async fn completed_http_and_tcp_connections_release_the_single_shared_slot() {
     .unwrap();
     until(|| collector.shared().connections.available_permits() == 1).await;
     assert_eq!(collector.diagnostics().accepted_batches, 32);
-    http_tx.send(()).unwrap();
-    tcp_tx.send(()).unwrap();
-    http_server.await.unwrap();
-    tcp_server.await.unwrap();
+    server.stop().await;
     assert!(collector.shutdown(deadline()).await.drained);
 }
 

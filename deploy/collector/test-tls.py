@@ -3,7 +3,7 @@
 
 Usage: python3 deploy/collector/test-tls.py /absolute/path/to/haproxy
 Only loopback listeners are started. No system certificate store is modified.
-The echo backends validate transport headers and opaque byte preservation only;
+The shared echo backend validates transport headers and opaque byte preservation only;
 payloads are deliberately not application messages or collector ACKs.
 """
 import contextlib
@@ -11,7 +11,6 @@ import http.client
 import http.server
 import pathlib
 import socket
-import socketserver
 import ssl
 import subprocess
 import sys
@@ -20,7 +19,20 @@ import threading
 import time
 
 
-class HttpBackend(http.server.BaseHTTPRequestHandler):
+class EchoBackend(http.server.BaseHTTPRequestHandler):
+    def handle(self):
+        self.request.settimeout(3)
+        try:
+            if self.rfile.peek(1)[:1] != b"M":
+                return super().handle()
+            while True:
+                data = self.rfile.read1(65536)
+                if not data:
+                    return
+                self.wfile.write(data)
+        except (OSError, TimeoutError):
+            return
+
     def do_POST(self):
         if self.headers.get("Authorization") != "Bearer tls-smoke-only":
             self.send_error(401)
@@ -37,23 +49,6 @@ class HttpBackend(http.server.BaseHTTPRequestHandler):
 
     def log_message(self, *_args):
         pass
-
-
-class TcpBackend(socketserver.BaseRequestHandler):
-    def handle(self):
-        self.request.settimeout(3)
-        try:
-            while True:
-                data = self.request.recv(65536)
-                if not data:
-                    return
-                self.request.sendall(data)
-        except (OSError, TimeoutError):
-            return
-
-
-class ThreadedTcp(socketserver.ThreadingTCPServer):
-    daemon_threads = True
 
 
 def unused_port():
@@ -99,10 +94,8 @@ def main():
             pem = directory / (name + ".pem")
             pem.write_bytes(cert.read_bytes() + key.read_bytes())
             pem.chmod(0o600)
-        http_backend = http.server.ThreadingHTTPServer(("127.0.0.1", 0), HttpBackend)
-        tcp_backend = ThreadedTcp(("127.0.0.1", 0), TcpBackend)
-        for server in [http_backend, tcp_backend]:
-            threading.Thread(target=server.serve_forever, daemon=True).start()
+        backend = http.server.ThreadingHTTPServer(("127.0.0.1", 0), EchoBackend)
+        threading.Thread(target=backend.serve_forever, daemon=True).start()
         https_port, tls_tcp_port, local_tcp_port = unused_port(), unused_port(), unused_port()
         common = {"/etc/haproxy/tls/collector.pem": str(directory / "collector.pem"),
                   "/etc/haproxy/tls/clients-ca.pem": str(ca),
@@ -111,8 +104,8 @@ def main():
         server_text = (templates / "haproxy-server.cfg").read_text()
         server_text = server_text.replace("bind :9443", "bind 127.0.0.1:" + str(https_port))
         server_text = server_text.replace("bind :9444", "bind 127.0.0.1:" + str(tls_tcp_port))
-        server_text = server_text.replace("127.0.0.1:9091", "127.0.0.1:" + str(http_backend.server_port))
-        server_text = server_text.replace("127.0.0.1:9092", "127.0.0.1:" + str(tcp_backend.server_address[1]))
+        assert server_text.count("127.0.0.1:9091") == 2
+        server_text = server_text.replace("127.0.0.1:9091", "127.0.0.1:" + str(backend.server_port))
         client_text = (templates / "haproxy-tcp-client.cfg").read_text()
         client_text = client_text.replace("127.0.0.1:19092", "127.0.0.1:" + str(local_tcp_port))
         client_text = client_text.replace("collector.example.internal:9444", "127.0.0.1:" + str(tls_tcp_port))
@@ -154,7 +147,7 @@ def main():
             # The sender's loopback tunnel verifies server identity and presents a
             # client certificate. Multiple opaque payloads retain their exact bytes.
             with socket.create_connection(("127.0.0.1", local_tcp_port), timeout=3) as stream:
-                for frame in [payload, bytes(range(256)) * 4]:
+                for frame in [b"MXS1" + payload, bytes(range(256)) * 4]:
                     stream.sendall(frame)
                     assert receive(stream, len(frame)) == frame
             # The TLS endpoint must reject clients without the required certificate.
@@ -162,7 +155,7 @@ def main():
             try:
                 with context.wrap_socket(socket.create_connection(("127.0.0.1", tls_tcp_port), timeout=3),
                                          server_hostname="collector.example.internal") as stream:
-                    stream.sendall(payload)
+                    stream.sendall(b"MXS1" + payload)
                     rejected = not stream.recv(1)
             except ssl.SSLError:
                 rejected = True
@@ -177,9 +170,8 @@ def main():
                     process.kill()
                     process.wait()
                 output.close()
-            for server in [http_backend, tcp_backend]:
-                server.shutdown()
-                server.server_close()
+            backend.shutdown()
+            backend.server_close()
 
 
 if __name__ == "__main__":

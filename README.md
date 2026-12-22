@@ -180,21 +180,26 @@ matching `String` or `LowCardinality(String)` column in every table that receive
 
 ### Collector configuration
 
-Build the collector and validate the [sample configuration](deploy/collector/collector.toml)
-without opening a listener or writing to ClickHouse.
+Build the collector from this checkout and validate the
+[sample configuration](deploy/collector/collector.toml) without opening a
+listener or writing to ClickHouse.
 
 ```sh
-cargo build --release -p metrics-summary-collector --all-features
+cargo build --release -p metrics-summary-collector
 target/release/metrics-summary-collector --config deploy/collector/collector.toml --check-config
 ```
 
-The template listens on HTTP at `0.0.0.0:9091`. Set `tcp_listen` to enable TCP.
+The collector accepts HTTP and framed TCP on **one port**. The template sets
+`listen = "0.0.0.0:9091"`. Clients can use `http://127.0.0.1:9091/v1/batches`
+or `tcp://127.0.0.1:9091` on the same host. If you run the published
+`0.1.0-rc.1` binary, use [its separate listener configuration](https://github.com/SF-Zhou/metrics-exporter-summary/blob/v0.1.0-rc.1/deploy/collector/README.md).
+
 Supply `METRICS_COLLECTOR_TOKEN` and any required `CLICKHOUSE_PASSWORD` through
 the environment. For encrypted transport, terminate TLS at an HTTPS proxy or
 a TCP tunnel.
 
 The default `foldhash` feature assumes trusted batch producers. For untrusted
-senders, replace `--all-features` with `--no-default-features --features http,tcp,self-metrics`.
+senders, add `--no-default-features --features self-metrics` to the build command.
 Library users must disable `metrics-summary-core/foldhash` on every dependency path.
 The recorder always uses foldhash for local instrumentation.
 

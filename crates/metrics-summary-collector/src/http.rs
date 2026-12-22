@@ -11,79 +11,45 @@ use hyper_util::{
     rt::{TokioIo, TokioTimer},
     service::TowerToHyperService,
 };
-use tokio::{net::TcpListener, task::JoinSet};
-impl Collector {
-    /// Serve MessagePack HTTP ingestion and operational endpoints on the supplied listener.
-    ///
-    /// Requires the `http` feature. Any bind address is accepted. The listener
-    /// serves plaintext HTTP; optionally deploy an HTTPS proxy for TLS.
-    /// Requests authenticate using the token supplied to [`Collector::new`],
-    /// when configured.
-    ///
-    /// Routes are `POST /v1/batches`, authenticated `GET /diagnostics`, and
-    /// unauthenticated `GET /healthz` and `GET /readyz`. Ingestion accepts
-    /// uncompressed `application/msgpack` and an `Authorization: Bearer ...`
-    /// header. Successful Enqueued acknowledgment uses HTTP 202; storage
-    /// confirmation uses HTTP 200. Readiness reports admission capacity, not
-    /// database health or durability.
-    ///
-    /// When `shutdown` resolves, stop accepting connections and allow active
-    /// requests up to the configured request timeout before aborting them.
-    /// Accepted storage work continues independently; call [`Collector::shutdown`]
-    /// afterward to drain it. Returns an I/O error for a listener failure;
-    /// individual connection errors do not stop the server.
-    #[cfg_attr(docsrs, doc(cfg(feature = "http")))]
-    pub async fn serve_http(
-        &self,
-        listener: TcpListener,
-        shutdown: impl std::future::Future<Output = ()>,
-    ) -> std::io::Result<()> {
-        let app = Router::new()
-            .route("/v1/batches", post(ingest))
-            .route("/healthz", get(health))
-            .route("/readyz", get(ready))
-            .route("/diagnostics", get(diagnostics))
-            .with_state(self.clone());
-        let mut tasks = JoinSet::new();
-        let (close_tx, close_rx) = watch::channel(false);
-        tokio::pin!(shutdown);
-        loop {
-            // Completed tasks keep their connection permit until reaped. Reap
-            // before accepting so churn cannot build a hidden completed queue.
-            while tasks.try_join_next().is_some() {}
-            tokio::select! {
-                _=&mut shutdown=>break,
-                Some(_)=tasks.join_next(),if !tasks.is_empty()=>{},
-                connection=listener.accept(),if tasks.len()<self.config().max_connections=>{
-                    let(socket,_)=connection?;
-                    let Ok(permit)=self.shared().connections.clone().try_acquire_owned() else {drop(socket);continue;};
-                    let service=TowerToHyperService::new(app.clone());let mut close_rx=close_rx.clone();let timeout=Duration::from_millis(self.config().request_timeout_ms);
-                    tasks.spawn(async move {
-                        let mut builder=hyper::server::conn::http1::Builder::new();
-                        builder.timer(TokioTimer::new()).header_read_timeout(timeout).max_headers(32).max_buf_size(16*1024);
-                        let connection=builder.serve_connection(TokioIo::new(socket),service);
-                        tokio::pin!(connection);
-                        tokio::select! {
-                            _=&mut connection=>{},
-                            _=close_rx.changed()=>{connection.as_mut().graceful_shutdown();let _=tokio::time::timeout(timeout,connection).await;}
-                        }
-                        permit
-                    });
-                }
-            }
+use tokio::{io::AsyncReadExt, net::TcpStream};
+
+pub(super) fn router(collector: Collector) -> Router {
+    Router::new()
+        .route("/v1/batches", post(ingest))
+        .route("/healthz", get(health))
+        .route("/readyz", get(ready))
+        .route("/diagnostics", get(diagnostics))
+        .with_state(collector)
+}
+
+pub(super) async fn serve(
+    app: Router,
+    mut socket: TcpStream,
+    prefix: [u8; 4],
+    mut close: watch::Receiver<bool>,
+    timeout: Duration,
+) {
+    // Borrow both halves so the prefix can be replayed without a heap buffer.
+    let (reader, writer) = socket.split();
+    let stream = tokio::io::join(prefix.as_slice().chain(reader), writer);
+    let mut builder = hyper::server::conn::http1::Builder::new();
+    builder
+        .timer(TokioTimer::new())
+        .header_read_timeout(timeout)
+        .max_headers(32)
+        .max_buf_size(16 * 1024);
+    let service = TowerToHyperService::new(app);
+    let connection = builder.serve_connection(TokioIo::new(stream), service);
+    tokio::pin!(connection);
+    tokio::select! {
+        _ = &mut connection => {}
+        _ = close.changed() => {
+            connection.as_mut().graceful_shutdown();
+            let _ = connection.await;
         }
-        close_tx.send_replace(true);
-        let wait = async { while tasks.join_next().await.is_some() {} };
-        let _ = tokio::time::timeout(
-            Duration::from_millis(self.config().request_timeout_ms),
-            wait,
-        )
-        .await;
-        tasks.abort_all();
-        while tasks.join_next().await.is_some() {}
-        Ok(())
     }
 }
+
 fn authorized(collector: &Collector, request: &Request) -> bool {
     let token = request
         .headers()

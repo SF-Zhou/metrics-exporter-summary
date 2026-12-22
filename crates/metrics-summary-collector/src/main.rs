@@ -10,7 +10,7 @@ use std::{
     path::PathBuf,
     time::{Duration, Instant},
 };
-use tokio::sync::watch;
+use tokio::{net::TcpListener, sync::oneshot};
 
 #[derive(Parser)]
 #[command(
@@ -20,34 +20,32 @@ use tokio::sync::watch;
 struct Args {
     #[arg(long, env = "METRICS_COLLECTOR_CONFIG")]
     config: PathBuf,
-    /// Parse and validate configuration without binding listeners.
+    /// Parse and validate configuration without binding the listener.
     #[arg(long)]
     check_config: bool,
 }
 #[derive(Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 struct FileConfig {
-    http_listen: Option<SocketAddr>,
-    tcp_listen: Option<SocketAddr>,
+    listen: SocketAddr,
+    #[serde(default = "default_write_concurrency")]
     write_concurrency: usize,
+    #[serde(default = "default_shutdown_timeout_ms")]
     shutdown_timeout_ms: u64,
+    #[serde(default)]
     collector: CollectorConfig,
+    #[serde(default)]
     clickhouse: DatabaseConfig,
+    #[serde(default)]
     self_metrics: SelfMetricsConfig,
 }
-impl Default for FileConfig {
-    fn default() -> Self {
-        Self {
-            http_listen: None,
-            tcp_listen: None,
-            write_concurrency: 1,
-            shutdown_timeout_ms: 30_000,
-            collector: CollectorConfig::default(),
-            clickhouse: DatabaseConfig::default(),
-            self_metrics: SelfMetricsConfig::default(),
-        }
-    }
+fn default_write_concurrency() -> usize {
+    1
 }
+fn default_shutdown_timeout_ms() -> u64 {
+    30_000
+}
+
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct SelfMetricsConfig {
@@ -105,17 +103,6 @@ impl FileConfig {
         {
             return Err("invalid writer concurrency or shutdown timeout".into());
         }
-        if self.http_listen.is_none() && self.tcp_listen.is_none() {
-            return Err("at least one listener must be configured".into());
-        }
-        #[cfg(not(feature = "http"))]
-        if self.http_listen.is_some() {
-            return Err("rebuild with feature http for HTTP listener".into());
-        }
-        #[cfg(not(feature = "tcp"))]
-        if self.tcp_listen.is_some() {
-            return Err("rebuild with feature tcp for TCP listener".into());
-        }
         Ok(())
     }
     fn database(&self) -> Result<ClickHouseConfig, Box<dyn std::error::Error>> {
@@ -155,12 +142,6 @@ async fn signal() {
         let _ = tokio::signal::ctrl_c().await;
     }
 }
-#[cfg(any(feature = "http", feature = "tcp"))]
-async fn stopped(mut rx: watch::Receiver<bool>) {
-    if !*rx.borrow() {
-        let _ = rx.changed().await;
-    }
-}
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
@@ -181,6 +162,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if token.is_none() {
         return Err("METRICS_COLLECTOR_TOKEN is required by the service binary".into());
     }
+    let listener = TcpListener::bind(config.listen).await?;
     let writers = (0..config.write_concurrency)
         .map(|_| {
             ClickHouseBatchWriter::new(database.clone())
@@ -199,42 +181,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
-    let (tx, _rx) = watch::channel(false);
-    let mut servers: tokio::task::JoinSet<std::io::Result<()>> = tokio::task::JoinSet::new();
-    #[cfg(feature = "http")]
-    if let Some(address) = config.http_listen {
-        let listener = tokio::net::TcpListener::bind(address).await?;
-        let collector = collector.clone();
-        let rx = _rx.clone();
-        servers.spawn(async move { collector.serve_http(listener, stopped(rx)).await });
-    }
-    #[cfg(feature = "tcp")]
-    if let Some(address) = config.tcp_listen {
-        let listener = tokio::net::TcpListener::bind(address).await?;
-        let collector = collector.clone();
-        let rx = _rx.clone();
-        servers.spawn(async move { collector.serve_tcp(listener, stopped(rx)).await });
-    }
-    tracing::info!(self_metrics = self_metrics_enabled, "collector listening");
-    let listener_failed = tokio::select! {_ = signal()=>false,result=servers.join_next()=>{tracing::error!(?result,"collector listener stopped");true}};
-    tx.send_replace(true);
+    let (stop, stopped) = oneshot::channel();
+    tracing::info!(
+        listen = %listener.local_addr()?,
+        self_metrics = self_metrics_enabled,
+        "collector listening"
+    );
+    let server = collector.serve(listener, async {
+        let _ = stopped.await;
+    });
+    tokio::pin!(server);
+    let listener_result = tokio::select! {
+        _ = signal() => None,
+        result = &mut server => Some(result),
+    };
+    let _ = stop.send(());
     let shutdown_deadline = Instant::now() + Duration::from_millis(config.shutdown_timeout_ms);
-    let report = collector.shutdown(shutdown_deadline).await;
-    let drain_network = async { while servers.join_next().await.is_some() {} };
-    let _ = tokio::time::timeout_at(
-        tokio::time::Instant::from_std(shutdown_deadline),
-        drain_network,
-    )
-    .await;
-    servers.abort_all();
-    while servers.join_next().await.is_some() {}
+    // Drain accepted batches while active connections wait for their final ACK.
+    let finish_listener = async {
+        match listener_result {
+            Some(result) => result,
+            None => server.await,
+        }
+    };
+    let (report, network) = tokio::join!(
+        collector.shutdown(shutdown_deadline),
+        tokio::time::timeout_at(shutdown_deadline.into(), finish_listener),
+    );
     #[cfg(feature = "self-metrics")]
     if let Some(reporter) = reporter {
         reporter.finish(shutdown_deadline).await;
     }
     tracing::info!(report=%serde_json::to_string(&report)?,"collector shutdown");
-    if listener_failed {
-        return Err("collector listener failed".into());
+    match network {
+        Ok(result) => result?,
+        Err(_) => tracing::warn!("shutdown deadline reached while closing client connections"),
     }
     if !report.drained || report.dropped_after_acceptance > 0 {
         return Err(
@@ -250,20 +231,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn omitted_listeners_stay_disabled_after_toml_parsing() {
-        let tcp: FileConfig = toml::from_str("tcp_listen = \"127.0.0.1:9092\"").unwrap();
-        assert!(tcp.http_listen.is_none());
-        assert_eq!(tcp.tcp_listen, Some("127.0.0.1:9092".parse().unwrap()));
-
-        let http: FileConfig = toml::from_str("http_listen = \"127.0.0.1:9091\"").unwrap();
-        assert!(http.tcp_listen.is_none());
-        assert_eq!(http.http_listen, Some("127.0.0.1:9091".parse().unwrap()));
-    }
-
-    #[test]
     fn self_metrics_require_explicit_opt_in() {
         for text in ["", "[self_metrics]", "[self_metrics]\ninterval_ms = 1000"] {
-            let config: FileConfig = toml::from_str(text).unwrap();
+            let text = format!("listen = \"127.0.0.1:9091\"\n{text}");
+            let config: FileConfig = toml::from_str(&text).unwrap();
             assert!(!config.self_metrics.enabled);
             assert_eq!(config.self_metrics.interval_ms, 1_000);
         }

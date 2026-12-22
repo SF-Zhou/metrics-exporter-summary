@@ -1,12 +1,10 @@
 use super::*;
 use metrics_summary_core::{BatchId, MetricValue, Row, Source};
 use metrics_summary_protocol::{ack, encode_ack};
-#[cfg(feature = "tcp")]
-use std::net::TcpStream;
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     thread,
 };
 use uuid::Uuid;
@@ -71,11 +69,9 @@ fn batch() -> Arc<Batch> {
 fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(2)
 }
-#[cfg(feature = "http")]
 fn http_once(status: u16, body: Vec<u8>) -> (String, thread::JoinHandle<()>) {
     http_once_with_content_type(status, body, "application/msgpack")
 }
-#[cfg(feature = "http")]
 fn http_once_with_content_type(
     status: u16,
     body: Vec<u8>,
@@ -120,13 +116,11 @@ fn http_once_with_content_type(
     });
     (endpoint, thread)
 }
-#[cfg(feature = "http")]
 fn sink(url: String) -> RemoteSink {
     let mut c = RemoteConfig::new(Endpoint::Http(url));
     c.ack_policy = AckPolicy::ClickHouseConfirmed;
     RemoteSink::new(c).unwrap()
 }
-#[cfg(feature = "http")]
 #[test]
 fn http_errors_are_classified_and_2xx_requires_matching_strong_ack() {
     let b = batch();
@@ -173,7 +167,6 @@ fn http_errors_are_classified_and_2xx_requires_matching_strong_ack() {
     sink(url).write(b, deadline()).unwrap();
     server.join().unwrap();
 }
-#[cfg(feature = "http")]
 #[test]
 fn http_rejects_other_media_types_malformed_and_trailing_ack_data() {
     let b = batch();
@@ -199,7 +192,6 @@ fn http_rejects_other_media_types_malformed_and_trailing_ack_data() {
         server.join().unwrap();
     }
 }
-#[cfg(feature = "http")]
 #[test]
 fn invalid_credentials_debug_and_elapsed_deadlines() {
     let mut cfg = RemoteConfig::new(Endpoint::Http(
@@ -222,7 +214,6 @@ fn invalid_credentials_debug_and_elapsed_deadlines() {
     assert!(RemoteSink::new(invalid).is_err());
 }
 
-#[cfg(feature = "http")]
 #[test]
 fn http_and_https_accept_hostnames_and_remote_ip_addresses_without_opt_in() {
     for endpoint in [
@@ -242,7 +233,6 @@ fn http_and_https_accept_hostnames_and_remote_ip_addresses_without_opt_in() {
     }
 }
 
-#[cfg(feature = "http")]
 #[test]
 fn http_endpoint_rejects_missing_hosts_unsupported_schemes_and_url_metadata() {
     for endpoint in [
@@ -254,7 +244,7 @@ fn http_endpoint_rejects_missing_hosts_unsupported_schemes_and_url_metadata() {
         "http://[invalid]/v1/batches",
         "http://collector.example.com:70000/v1/batches",
         "ftp://collector.example.com/v1/batches",
-        "tcp://10.23.4.5:9092",
+        "tcp://10.23.4.5:9091",
         "file:///v1/batches",
         "http://user:secret@collector.example.com/v1/batches",
         "https://user:secret@collector.example.com/v1/batches",
@@ -270,15 +260,14 @@ fn http_endpoint_rejects_missing_hosts_unsupported_schemes_and_url_metadata() {
     }
 }
 
-#[cfg(feature = "tcp")]
 #[test]
 fn tcp_accepts_loopback_and_remote_socket_addresses_without_opt_in() {
     for address in [
-        "127.0.0.1:9092",
-        "10.23.4.5:9092",
-        "[::1]:9092",
-        "[fd00::42]:9092",
-        "[2001:db8::42]:9092",
+        "127.0.0.1:9091",
+        "10.23.4.5:9091",
+        "[::1]:9091",
+        "[fd00::42]:9091",
+        "[2001:db8::42]:9091",
     ] {
         assert!(
             RemoteSink::new(RemoteConfig::new(Endpoint::Tcp(address.parse().unwrap()))).is_ok(),
@@ -287,7 +276,6 @@ fn tcp_accepts_loopback_and_remote_socket_addresses_without_opt_in() {
     }
 }
 
-#[cfg(feature = "http")]
 #[test]
 fn invalid_labels_are_rejected_before_remote_connection() {
     for key in ["", "route\n"] {
@@ -301,7 +289,6 @@ fn invalid_labels_are_rejected_before_remote_connection() {
         assert!(error.message.contains("label"));
     }
 }
-#[cfg(feature = "tcp")]
 fn handshake(stream: &mut TcpStream) {
     let mut magic = [0; 4];
     stream.read_exact(&mut magic).unwrap();
@@ -312,7 +299,6 @@ fn handshake(stream: &mut TcpStream) {
     stream.read_exact(&mut token).unwrap();
     stream.write_all(b"MXS1").unwrap();
 }
-#[cfg(feature = "tcp")]
 fn frame(stream: &mut TcpStream) -> Vec<u8> {
     let mut length = [0; 4];
     stream.read_exact(&mut length).unwrap();
@@ -320,7 +306,6 @@ fn frame(stream: &mut TcpStream) -> Vec<u8> {
     stream.read_exact(&mut body).unwrap();
     body
 }
-#[cfg(feature = "tcp")]
 #[test]
 fn tcp_ack_loss_reconnect_reuses_exact_bytes_and_ids() {
     let b = batch();
@@ -366,7 +351,6 @@ fn tcp_ack_loss_reconnect_reuses_exact_bytes_and_ids() {
     assert!(sink.retry.is_none());
     server.join().unwrap();
 }
-#[cfg(feature = "tcp")]
 #[test]
 fn tcp_slow_trickle_obeys_total_deadline() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -392,7 +376,6 @@ fn tcp_slow_trickle_obeys_total_deadline() {
     server.join().unwrap();
 }
 
-#[cfg(feature = "http")]
 #[test]
 fn same_id_on_another_allocation_cannot_reuse_stale_bytes() {
     let b = batch();

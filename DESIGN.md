@@ -530,13 +530,13 @@ RemoteSink 配置 `ack_policy = Enqueued | ClickHouseConfirmed`，在请求中�
 
 响应携带完整 BatchId、实际确认级别及结果，RemoteSink 只接受同等或更强的确认；ClickHouseConfirmed 可以满足 Enqueued 请求，反向不成立。HTTP 可用 202 表示已入队、200 表示插入已确认，但 RemoteSink 必须同时校验响应消息，不能把任意 2xx 或仅连接成功当成有效确认。Enqueued 的 ACK 不允许在尚未完整接收/解码或尚未取得队列容量时发出；请求结束不能释放已交接给 collector 的数据。
 
-TCP 传输使用同一协议消息和成功边界：以 `MXS1` 加长度前缀 Bearer token 握手，服务端成功时返回 `MXS1`，随后每条 MessagePack 请求及 ACK 使用大端 u32 长度前缀。先校验长度上限再分配，响应带 BatchId。TCP write 成功不代表 collector 接收或 ClickHouse 插入成功；半帧断连、重连和 ACK 丢失都按同一源批次重试。HTTP/TCP 作为 remote 与 collector crate 的 feature，不另建两套摘要模型。
+TCP 传输使用同一协议消息和成功边界：以 `MXS1` 加长度前缀 Bearer token 握手，服务端成功时返回 `MXS1`，随后每条 MessagePack 请求及 ACK 使用大端 u32 长度前缀。先校验长度上限再分配，响应带 BatchId。TCP write 成功不代表 collector 接收或 ClickHouse 插入成功；半帧断连、重连和 ACK 丢失都按同一源批次重试。
 
 错误至少区分过载或暂时不可用、无效消息或不兼容版本、认证失败、提交结果未知。429/503、连接中断和超时可在总预算内重试；无效请求、版本及认证错误不能无限重试。collector 给出的重试建议不能延长客户端既定 deadline。网络 sink 每次 write 只执行一次发送尝试，由 core writer 管理源端重试；collector 另有接收后写入的有限重试预算，二者分别有上限。
 
 Enqueued 的 ACK 丢失也可能导致重发，因此两种策略都保留同样的批次身份和有界请求去重合同。ACK 已成功返回后，collector 的后续写入失败通过服务端诊断呈现，不异步撤销源端成功结果，也不要求已释放批次的应用重新采集。
 
-collector 的 HTTP/TCP 可绑定任意配置地址，包括 `0.0.0.0`、私网地址和 loopback；应用可以直接连接。提供的服务 binary 在两个传输上都要求 Bearer token；library 使用者可配置 token，也可传入 `None` 关闭认证。服务不内建 TLS，部署时可按需增加 HTTPS 终结代理或 TCP TLS 隧道；隧道可额外采用 mTLS。HTTPS 客户端始终校验证书链和主机名。明文 HTTP/TCP 会明文传输 token 和指标。`source_session_id` 只标识来源，不是凭据。目标数据库和表由 collector 配置，客户端不能任意指定；需要隔离应用时由认证信息绑定允许的 source 属性。协议层限制编码字节数、行数、标签数量、字符串长度和解码模型大小；压缩消息直接拒绝，不建立解压路径。摘要只包含有限数值及合法的统计结构。
+collector 通过顶层配置 `listen` 绑定一个地址，HTTP/1 和原生 TCP 共用同一端口。每条连接只在建立时识别一次协议。以 `MXS1` 开头的连接进入 TCP 握手，HTTP 请求交给 Hyper 处理。两种协议共用连接、请求和待写批次的配额。提供的服务 binary 在两个传输上都要求 Bearer token；library 使用者可配置 token，也可传入 `None` 关闭认证。服务不内建 TLS，部署时可按需增加 HTTPS 终结代理或 TCP TLS 隧道；隧道可额外采用 mTLS。HTTPS 客户端始终校验证书链和主机名。明文 HTTP/TCP 会明文传输 token 和指标。`source_session_id` 只标识来源，不是凭据。目标数据库和表由 collector 配置，客户端不能任意指定；需要隔离应用时由认证信息绑定允许的 source 属性。协议层限制编码字节数、行数、标签数量、字符串长度和解码模型大小；压缩消息直接拒绝，不建立解压路径。摘要只包含有限数值及合法的统计结构。
 
 ### 7.6 独立 collector：多节点合批
 
@@ -714,4 +714,4 @@ t-digest 不承诺通用的固定相对误差。要验证顺序、重复值、�
 
 三种后端和多 crate 均在当前仓库实现。MSRV 为 Rust 1.100，依赖版本约束由各 `Cargo.toml` 声明；workspace 使用考虑 `rust-version` 的 resolver 3。`Cargo.lock` 在本地生成且不纳入版本控制。CI、镜像构建和发布验证先生成 lockfile，再用 `--locked` 保持同一次验证的解析结果；需要复现时应随构建产物保存该文件。ClickHouse 验证版本为 26.8.6.5 LTS，DDL、查询及真实集成测试在 `deploy/clickhouse` 和相关 crate 测试目录中。发布到外部 registry 或修改已有生产库不属于当前交付。
 
-HTTP/TCP wire v1 使用 MessagePack，拒绝压缩消息以保证接收和解码限额可直接核算；以后增加压缩需要独立协议能力协商和解压预算。collector 监听地址由部署配置，模板使用 `0.0.0.0:9091` 提供直接 HTTP；应用也可以使用直接 TCP，或按需经 HTTPS 代理/TCP TLS 隧道连接。服务 binary 在所有连接方式下均要求 Bearer token 认证。HTTP 为默认 feature，TCP 通过 `tcp` feature 启用，二者复用同一身份、验证、ACK 和合批生命周期。部署模板、健康/诊断、优雅退出和认证配置见 `deploy/collector`。
+HTTP/TCP wire v1 使用 MessagePack，拒绝压缩消息以保证接收和解码限额可直接核算；以后增加压缩需要独立协议能力协商和解压预算。部署模板使用 `listen = "0.0.0.0:9091"` 同时接收 HTTP 和 TCP。应用可以直连，也可以经 HTTPS 代理或 TCP TLS 隧道连接。服务端对两种协议的指标上报都要求 Bearer token 认证。remote 和 collector 始终支持两种协议，即使关闭所有默认 feature 也可使用 HTTP 与 TCP。部署模板、健康/诊断、优雅退出和认证配置见 `deploy/collector`。

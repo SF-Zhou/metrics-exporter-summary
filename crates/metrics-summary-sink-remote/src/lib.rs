@@ -1,4 +1,3 @@
-#![cfg(any(feature = "http", feature = "tcp"))]
 //! Send bounded metric summary batches to a remote collector over HTTP or TCP.
 //!
 //! [`RemoteSink`] implements [`Sink`] for use with
@@ -7,17 +6,10 @@
 //! policy. Retries preserve the batch
 //! identity, source, collection timestamp, statistical duration, and row values.
 //!
-//! # Features
-//!
-//! | Feature | Default | API |
-//! | --- | --- | --- |
-//! | `http` | Yes | `Endpoint::Http`, HTTP or HTTPS with certificate verification |
-//! | `tcp` | No | `Endpoint::Tcp`, framed MessagePack with optional external TLS |
-//! | `foldhash` | Yes | Faster duplicate checks during batch validation |
-//!
-//! Enable `tcp` with `features = ["tcp"]`; use `default-features = false` for a
-//! TCP-only client. With neither transport enabled, this crate exports no API.
-//! Both transports use the same MessagePack batch and acknowledgment format.
+//! [`Endpoint::Http`] and [`Endpoint::Tcp`] are available in every build.
+//! The collector identifies each connection by its prefix, so both transports
+//! can use the same port and share the MessagePack batch and acknowledgment format.
+//! The default `foldhash` feature speeds up duplicate checks during validation.
 //!
 //! # HTTP example
 //!
@@ -27,14 +19,13 @@
 //! `RemoteConfig::tls_ca_pem` adds trust roots for a private certificate authority.
 //!
 //! ```no_run
-//! # #[cfg(feature = "http")]
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! use metrics_exporter_summary::{metrics, Builder};
 //! use metrics_summary_sink_remote::{AckPolicy, Endpoint, RemoteConfig, RemoteSink};
 //! use std::time::Duration;
 //!
 //! let mut remote = RemoteConfig::new(Endpoint::Http(
-//!     "http://collector.example.com/v1/batches".into(),
+//!     "http://collector.example.com:9091/v1/batches".into(),
 //! ));
 //! remote.bearer_token = Some(std::env::var("METRICS_COLLECTOR_TOKEN")?);
 //! remote.ack_policy = AckPolicy::ClickHouseConfirmed;
@@ -50,8 +41,6 @@
 //! }
 //! # Ok(())
 //! # }
-//! # #[cfg(not(feature = "http"))]
-//! # fn main() {}
 //! ```
 //!
 //! # TCP example
@@ -60,11 +49,10 @@
 //! built-in TLS; deployments can optionally route it through a TLS tunnel.
 //!
 //! ```no_run
-//! # #[cfg(feature = "tcp")]
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! use metrics_summary_sink_remote::{AckPolicy, Endpoint, RemoteConfig, RemoteSink};
 //!
-//! let mut config = RemoteConfig::new(Endpoint::Tcp("10.0.0.8:9092".parse()?));
+//! let mut config = RemoteConfig::new(Endpoint::Tcp("10.0.0.8:9091".parse()?));
 //! config.bearer_token = Some(std::env::var("METRICS_COLLECTOR_TOKEN")?);
 //! config.ack_policy = AckPolicy::ClickHouseConfirmed;
 //! let sink = RemoteSink::new(config)?;
@@ -72,8 +60,6 @@
 //! # let _ = sink;
 //! # Ok(())
 //! # }
-//! # #[cfg(not(feature = "tcp"))]
-//! # fn main() {}
 //! ```
 //!
 //! # Delivery and resource limits
@@ -102,21 +88,15 @@
 //! directly, while HTTPS verifies the server's certificate and hostname.
 //! See the [collector deployment guide](https://github.com/SF-Zhou/metrics-exporter-summary/tree/main/deploy/collector)
 //! for TLS proxy configuration and coordinated timeout settings.
-#![cfg_attr(docsrs, feature(doc_cfg))]
 #![warn(missing_docs)]
 
 use bytes::Bytes;
 use metrics_summary_core::{Batch, CommitOutcome, CompletionBoundary, ErrorKind, Sink, WriteError};
 use metrics_summary_protocol::{decode_ack, encode_request, validate_ack, Status, MAX_ACK_BYTES};
 pub use metrics_summary_protocol::{AckPolicy, ProtocolLimits};
-#[cfg(any(feature = "http", feature = "tcp"))]
-use std::io::Read;
-#[cfg(feature = "tcp")]
 use std::{
-    io::Write,
+    io::{Read, Write},
     net::{SocketAddr, TcpStream},
-};
-use std::{
     sync::{Arc, Weak},
     time::{Duration, Instant},
 };
@@ -124,16 +104,12 @@ use std::{
 #[derive(Clone, Debug)]
 /// Transport and destination for a remote collector.
 pub enum Endpoint {
-    /// Full HTTP or HTTPS ingestion URL, such as `http://collector.example.com/v1/batches`.
-    #[cfg_attr(docsrs, doc(cfg(feature = "http")))]
-    #[cfg(feature = "http")]
+    /// Full HTTP or HTTPS ingestion URL, such as `http://collector.example.com:9091/v1/batches`.
     Http(
         /// Full ingestion URL with no credentials, query string, or fragment.
         String,
     ),
     /// Direct TCP collector endpoint or endpoint of an optional TLS tunnel.
-    #[cfg_attr(docsrs, doc(cfg(feature = "tcp")))]
-    #[cfg(feature = "tcp")]
     Tcp(
         /// IPv4 or IPv6 socket address.
         SocketAddr,
@@ -153,8 +129,6 @@ pub struct RemoteConfig {
     pub bearer_token: Option<String>,
     /// Additional PEM trust roots for a private HTTPS collector; hostname verification remains enabled.
     /// A configured bundle must contain 1..=1,048,576 bytes and 1..=32 certificates.
-    #[cfg_attr(docsrs, doc(cfg(feature = "http")))]
-    #[cfg(feature = "http")]
     pub tls_ca_pem: Option<Vec<u8>>,
     /// Connection establishment timeout. Defaults to 3 seconds; must be positive and at most one hour.
     pub connect_timeout: Duration,
@@ -187,7 +161,6 @@ impl RemoteConfig {
             endpoint,
             ack_policy: AckPolicy::Enqueued,
             bearer_token: None,
-            #[cfg(feature = "http")]
             tls_ca_pem: None,
             connect_timeout: Duration::from_secs(3),
             request_timeout: Duration::from_secs(10),
@@ -233,9 +206,7 @@ fn remaining(deadline: Instant) -> Result<Duration, WriteError> {
 pub struct RemoteSink {
     config: RemoteConfig,
     retry: Option<(Weak<Batch>, Bytes)>,
-    #[cfg(feature = "http")]
     client: Option<reqwest::blocking::Client>,
-    #[cfg(feature = "tcp")]
     stream: Option<TcpStream>,
 }
 impl RemoteSink {
@@ -266,7 +237,6 @@ impl RemoteSink {
         }) {
             return Err(ConfigError("invalid bearer token".into()));
         }
-        #[cfg(feature = "http")]
         if let Some(pem) = &config.tls_ca_pem {
             if pem.is_empty() || pem.len() > 1024 * 1024 {
                 return Err(ConfigError(
@@ -281,38 +251,30 @@ impl RemoteSink {
                 ));
             }
         }
-        match &config.endpoint {
-            #[cfg(feature = "http")]
-            Endpoint::Http(endpoint) => {
-                let url = url::Url::parse(endpoint).map_err(|e| ConfigError(e.to_string()))?;
-                if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
-                    return Err(ConfigError(
-                        "HTTP or HTTPS endpoint with a host is required".into(),
-                    ));
-                }
-                if !url.username().is_empty()
-                    || url.password().is_some()
-                    || url.query().is_some()
-                    || url.fragment().is_some()
-                {
-                    return Err(ConfigError(
-                        "endpoint must not contain credentials, query, or fragment".into(),
-                    ));
-                }
+        if let Endpoint::Http(endpoint) = &config.endpoint {
+            let url = url::Url::parse(endpoint).map_err(|e| ConfigError(e.to_string()))?;
+            if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
+                return Err(ConfigError(
+                    "HTTP or HTTPS endpoint with a host is required".into(),
+                ));
             }
-            #[cfg(feature = "tcp")]
-            Endpoint::Tcp(_) => {}
+            if !url.username().is_empty()
+                || url.password().is_some()
+                || url.query().is_some()
+                || url.fragment().is_some()
+            {
+                return Err(ConfigError(
+                    "endpoint must not contain credentials, query, or fragment".into(),
+                ));
+            }
         }
         Ok(Self {
             config,
             retry: None,
-            #[cfg(feature = "http")]
             client: None,
-            #[cfg(feature = "tcp")]
             stream: None,
         })
     }
-    #[cfg(feature = "http")]
     fn http(
         &mut self,
         endpoint: &str,
@@ -422,7 +384,6 @@ impl RemoteSink {
         }
         Ok(bytes)
     }
-    #[cfg(feature = "tcp")]
     fn tcp(
         &mut self,
         addr: SocketAddr,
@@ -529,9 +490,7 @@ impl RemoteSink {
         deadline: Instant,
     ) -> Result<(), WriteError> {
         let response = match self.config.endpoint.clone() {
-            #[cfg(feature = "http")]
             Endpoint::Http(endpoint) => self.http(&endpoint, body.clone(), deadline)?,
-            #[cfg(feature = "tcp")]
             Endpoint::Tcp(addr) => self.tcp(addr, body, deadline)?,
         };
         let ack = decode_ack(&response)
@@ -610,7 +569,6 @@ impl Sink for RemoteSink {
     }
 }
 
-#[cfg(feature = "tcp")]
 fn read_tcp(
     stream: &mut TcpStream,
     mut buffer: &mut [u8],
@@ -637,7 +595,6 @@ fn read_tcp(
     }
     Ok(())
 }
-#[cfg(feature = "tcp")]
 fn write_tcp(
     stream: &mut TcpStream,
     mut buffer: &[u8],
@@ -664,7 +621,6 @@ fn write_tcp(
     }
     Ok(())
 }
-#[cfg(feature = "tcp")]
 fn tcp_error(e: std::io::Error) -> WriteError {
     error(
         if matches!(

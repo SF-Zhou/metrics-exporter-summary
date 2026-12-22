@@ -2,6 +2,22 @@
 
 All seven crates in this workspace share a release version.
 
+## Unreleased
+
+### Upgrading from 0.1.0-rc.1
+
+- The collector now accepts HTTP and framed TCP on one port.
+  Replace `http_listen` and `tcp_listen` with one top-level `listen` address
+  in [collector.toml](deploy/collector/collector.toml). Point both clients
+  and any proxy backends at that address. The MessagePack wire format and
+  ACK policies are unchanged.
+- Remove `http` and `tcp` from Cargo features for `metrics-summary-collector`
+  and `metrics-summary-sink-remote`. HTTP and TCP remain available even
+  with `--no-default-features`. Review access to the shared port if you
+  previously exposed a single protocol.
+- Embedded collectors can replace separate `serve_http` and `serve_tcp` calls
+  with `Collector::serve(listener, shutdown)`.
+
 ## 0.1.0-rc.1
 
 ### Upgrading from 0.1.0-alpha
@@ -61,10 +77,7 @@ Normalize external input before using it in metric names or labels.
 The default `foldhash` feature also speeds up general validation and collector
 batch ID lookups for trusted senders. For untrusted senders, use the standard
 library hasher for ingestion while keeping HTTP, TCP and self-monitoring.
-
-```sh
-cargo build --release -p metrics-summary-collector --no-default-features --features http,tcp,self-metrics
-```
+See the [0.1.0-rc.1 collector build instructions](https://github.com/SF-Zhou/metrics-exporter-summary/blob/v0.1.0-rc.1/deploy/collector/README.md).
 
 Cargo combines features across dependencies. Library users should disable
 `metrics-summary-core/foldhash` on every dependency path.

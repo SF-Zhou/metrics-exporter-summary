@@ -26,27 +26,26 @@ cargo +stable package --workspace --all-features --locked --registry crates-io
 cargo +stable publish --workspace --all-features --locked --registry crates-io --dry-run
 ```
 
-Run the optional transport test matrix from `.github/workflows/ci.yml` as well.
-Those tests include actual TOML configuration and TCP service startup, rather
-than only checking that feature combinations compile. For storage or dashboard
-changes, run the disposable ClickHouse and Grafana checks described in their
-deployment guides. CI verifies the workspace archives by unpacking and building
-each crate; a file listing alone does not provide that check.
+Run the collector and remote sink tests from `.github/workflows/ci.yml` with
+and without default features. Verify that both builds accept HTTP and framed
+TCP on the same port. For storage or dashboard changes, run the disposable
+ClickHouse and Grafana checks described in their deployment guides. CI verifies
+the workspace archives by unpacking and building each crate.
 
-All seven packages configure docs.rs to build every feature. The remote and
-collector API pages annotate HTTP/TCP requirements using `doc(cfg)`; this
-documentation-only setting uses docs.rs's nightly toolchain. CI also checks that
-build mode. Using the lockfile generated above, reproduce it locally with:
+All seven packages configure docs.rs to build every feature. The collector
+annotates optional APIs using `doc(cfg)`. CI reproduces the docs.rs build on
+nightly. To run it locally, use the lockfile generated above.
 
 ```sh
 RUSTDOCFLAGS="--cfg docsrs -Dwarnings -Dmissing_docs" cargo +nightly doc --workspace --all-features --no-deps --locked
 ```
 
-The examples compile as doctests; in-memory examples run without external
-services, while network examples use `no_run`. Inspect the generated remote
-`Endpoint` and collector `serve_http`/`serve_tcp` pages for feature badges before
-publishing. The docs.rs service builds the uploaded crate versions; changing
-local documentation alone does not update the public site.
+The examples compile as doctests. In-memory examples run without external
+services, while network examples use `no_run`. Before publishing, check the
+`self-metrics` badge on `Collector::sample_self_metrics`. The remote sink's
+`Endpoint::Http` and `Endpoint::Tcp`, along with `Collector::serve`, are
+available without optional features. The docs.rs service builds the uploaded
+crate versions.
 
 Inspect the generated `target/package/*.crate` files for licenses, README,
 configuration metadata and the expected VCS revision. A local registry mirror
