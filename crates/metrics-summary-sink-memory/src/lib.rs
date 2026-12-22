@@ -64,7 +64,7 @@
 #![warn(missing_docs)]
 
 use metrics_summary_core::{
-    Batch, BatchId, CommitOutcome, CompletionBoundary, ErrorKind, Sink, Source, ValidationLimits,
+    Batch, BatchId, CommitOutcome, CompletionBoundary, ErrorKind, Sink, ValidationLimits,
     WriteError,
 };
 use parking_lot::Mutex;
@@ -105,6 +105,8 @@ impl std::error::Error for ConfigError {}
 pub struct MemorySink {
     shared: Arc<Shared>,
     validation: ValidationLimits,
+    // Reuse capacity across writes. Retired batches are dropped after unlocking.
+    retired: Vec<Arc<Batch>>,
 }
 
 /// Cloneable read-only access to successful snapshots, including after writer shutdown.
@@ -118,16 +120,11 @@ struct Shared {
     state: Mutex<State>,
 }
 
-#[derive(Clone)]
-struct RetainedSnapshot {
-    batch: Arc<Batch>,
-    bytes: usize,
-}
-
 #[derive(Default)]
 struct State {
-    snapshots: VecDeque<RetainedSnapshot>,
-    source: Option<(BatchId, Source)>,
+    // One session, strictly increasing sequence. Each successful publication
+    // retains at least the newest batch, which also carries our source binding.
+    snapshots: VecDeque<Arc<Batch>>,
     retained_bytes: usize,
     max_evicted_sequence: u64,
     published_snapshots: u64,
@@ -138,90 +135,80 @@ struct State {
     writer_closed: bool,
 }
 
-/// A replacement prepared without mutating visible history. Keeping the old ring
-/// intact until the final deadline check makes failed planning atomic as well.
+/// The prefix to evict and the resulting counters. No history changes until
+/// the final deadline check in `publish`.
 struct Publication {
-    snapshots: VecDeque<RetainedSnapshot>,
-    id: BatchId,
-    first_source: Option<Source>,
+    evict: usize,
     retained_bytes: usize,
     max_evicted_sequence: u64,
-    evicted_snapshots: u64,
     evicted_bytes: u64,
 }
 
 impl State {
+    fn by_sequence(&self, sequence: u64) -> Option<&Arc<Batch>> {
+        self.snapshots
+            .binary_search_by_key(&sequence, |snapshot| snapshot.id.sequence)
+            .ok()
+            .map(|i| &self.snapshots[i])
+    }
+
     fn prepare_publication(
         &self,
-        batch: &Arc<Batch>,
         bytes: usize,
         retention: Retention,
         deadline: Instant,
     ) -> Result<Publication, WriteError> {
         let mut retained_bytes = self.retained_bytes;
-        let mut evicted_count = 0;
+        let mut evict = 0;
         let mut evicted_bytes = self.evicted_bytes;
         let mut max_evicted_sequence = self.max_evicted_sequence;
-        // The caller already checked that this batch fits by itself. Use the
-        // cached sizes instead of scanning every row of every evicted batch.
+        // Every batch in the ring already has a verified, cached byte count.
         for snapshot in &self.snapshots {
-            check_deadline(deadline)?;
-            if self.snapshots.len() - evicted_count < retention.max_snapshots
+            if self.snapshots.len() - evict < retention.max_snapshots
                 && retained_bytes <= retention.max_retained_bytes - bytes
             {
                 break;
             }
-            retained_bytes -= snapshot.bytes;
-            evicted_count += 1;
-            evicted_bytes =
-                evicted_bytes.saturating_add(u64::try_from(snapshot.bytes).unwrap_or(u64::MAX));
-            max_evicted_sequence = max_evicted_sequence.max(snapshot.batch.id.sequence);
-        }
-        let mut snapshots = VecDeque::with_capacity(self.snapshots.len() - evicted_count + 1);
-        for snapshot in self.snapshots.iter().skip(evicted_count) {
             check_deadline(deadline)?;
-            snapshots.push_back(snapshot.clone());
+            let size = snapshot.estimated_bytes();
+            retained_bytes -= size;
+            evict += 1;
+            evicted_bytes = evicted_bytes.saturating_add(u64::try_from(size).unwrap_or(u64::MAX));
+            max_evicted_sequence = snapshot.id.sequence;
         }
-        snapshots.push_back(RetainedSnapshot {
-            batch: batch.clone(),
-            bytes,
-        });
-        let first_source = self.source.is_none().then(|| batch.source.clone());
-        check_deadline(deadline)?;
         Ok(Publication {
-            snapshots,
-            id: batch.id,
-            first_source,
+            evict,
             retained_bytes: retained_bytes + bytes,
             max_evicted_sequence,
-            evicted_snapshots: self
-                .evicted_snapshots
-                .saturating_add(u64::try_from(evicted_count).unwrap_or(u64::MAX)),
             evicted_bytes,
         })
     }
 
-    /// The caller must release the history lock before dropping the returned ring.
     fn publish(
         &mut self,
         publication: Publication,
+        batch: &Arc<Batch>,
+        retired: &mut Vec<Arc<Batch>>,
         deadline: Instant,
-    ) -> Result<VecDeque<RetainedSnapshot>, WriteError> {
-        check_deadline(deadline)?;
-        // No allocation, row traversal or last-Arc destruction follows this check
-        // until the complete replacement and its metadata have become visible.
-        let retired = std::mem::replace(&mut self.snapshots, publication.snapshots);
-        if let Some(source) = publication.first_source {
-            self.source = Some((publication.id, source));
-        } else if let Some((latest_id, _)) = &mut self.source {
-            *latest_id = publication.id;
+    ) -> Result<(), WriteError> {
+        debug_assert!(retired.is_empty());
+        if publication.evict == 0 {
+            self.snapshots.reserve(1);
         }
+        retired.reserve(publication.evict);
+        check_deadline(deadline)?;
+        // All storage is reserved. Move the evicted prefix out without
+        // dropping its last references or cloning any surviving snapshots.
+        retired.extend(self.snapshots.drain(..publication.evict));
+        self.snapshots.push_back(batch.clone());
         self.retained_bytes = publication.retained_bytes;
         self.max_evicted_sequence = publication.max_evicted_sequence;
-        self.evicted_snapshots = publication.evicted_snapshots;
+        self.evicted_snapshots = self
+            .evicted_snapshots
+            .saturating_add(u64::try_from(publication.evict).unwrap_or(u64::MAX));
         self.evicted_bytes = publication.evicted_bytes;
         self.published_snapshots = self.published_snapshots.saturating_add(1);
-        Ok(retired)
+        Ok(())
     }
 }
 
@@ -330,6 +317,7 @@ impl MemorySink {
             Self {
                 shared: shared.clone(),
                 validation,
+                retired: Vec::new(),
             },
             SnapshotReader { shared },
         ))
@@ -356,24 +344,20 @@ impl Sink for MemorySink {
             return Err(timeout());
         };
         check_deadline(deadline)?;
-        if let Some((latest_id, source)) = &state.source {
-            if latest_id.source_session_id != batch.id.source_session_id {
+        if let Some(latest) = state.snapshots.back() {
+            if latest.id.source_session_id != batch.id.source_session_id {
                 return Err(permanent(
                     "memory sink is bound to a different source session",
                 ));
             }
-            if source != &batch.source {
+            if latest.source != batch.source {
                 return Err(permanent(
                     "source metadata changed within a recorder session",
                 ));
             }
-            if batch.id.sequence <= latest_id.sequence {
-                if let Some(previous) = state
-                    .snapshots
-                    .iter()
-                    .find(|previous| previous.batch.id == batch.id)
-                {
-                    if previous.batch.as_ref() != batch.as_ref() {
+            if batch.id.sequence <= latest.id.sequence {
+                if let Some(previous) = state.by_sequence(batch.id.sequence) {
+                    if !Arc::ptr_eq(previous, &batch) && previous != &batch {
                         return Err(permanent("batch ID was reused with conflicting content"));
                     }
                     check_deadline(deadline)?;
@@ -383,13 +367,12 @@ impl Sink for MemorySink {
                 return Err(permanent("batch is older than the publication watermark and cannot be verified after eviction"));
             }
         }
-        let publication =
-            state.prepare_publication(&batch, bytes, self.shared.retention, deadline)?;
-        let retired = state.publish(publication, deadline)?;
+        let publication = state.prepare_publication(bytes, self.shared.retention, deadline)?;
+        state.publish(publication, &batch, &mut self.retired, deadline)?;
         drop(state);
         // Once publication succeeds, non-interruptible deallocation may exceed
         // the deadline. Returning NotCommitted here would misreport visible data.
-        drop(retired);
+        self.retired.clear();
         Ok(())
     }
 
@@ -407,31 +390,22 @@ impl Drop for MemorySink {
 impl SnapshotReader {
     /// Returns the most recently published complete snapshot, without triggering collection.
     pub fn latest(&self) -> Option<Arc<Batch>> {
-        self.shared
-            .state
-            .lock()
-            .snapshots
-            .back()
-            .map(|snapshot| snapshot.batch.clone())
+        self.shared.state.lock().snapshots.back().cloned()
     }
 
     /// Looks up an exact source batch ID, never substitutes another sequence.
     pub fn get(&self, id: BatchId) -> Result<Arc<Batch>, ReadError> {
         let state = self.shared.state.lock();
-        let Some((latest_id, _)) = &state.source else {
+        let Some(latest) = state.snapshots.back() else {
             return Err(ReadError::NotVisible);
         };
-        if latest_id.source_session_id != id.source_session_id {
+        if latest.id.source_session_id != id.source_session_id {
             return Err(ReadError::WrongSource);
         }
-        if let Some(snapshot) = state
-            .snapshots
-            .iter()
-            .find(|snapshot| snapshot.batch.id == id)
-        {
-            return Ok(snapshot.batch.clone());
+        if let Some(snapshot) = state.by_sequence(id.sequence) {
+            return Ok(snapshot.clone());
         }
-        if id.sequence > latest_id.sequence {
+        if id.sequence > latest.id.sequence {
             Err(ReadError::NotVisible)
         } else {
             Err(ReadError::NotRetained {
@@ -450,8 +424,8 @@ impl SnapshotReader {
             return Err(ReadError::InvalidLimit);
         }
         let mut state = self.shared.state.lock();
-        if let (Some(cursor), Some((latest_id, _))) = (cursor, &state.source) {
-            if cursor.source_session_id != latest_id.source_session_id {
+        if let (Some(cursor), Some(latest)) = (cursor, state.snapshots.back()) {
+            if cursor.source_session_id != latest.id.source_session_id {
                 return Err(ReadError::WrongSource);
             }
         }
@@ -460,16 +434,18 @@ impl SnapshotReader {
         if retention_gap {
             state.retention_gap_queries = state.retention_gap_queries.saturating_add(1);
         }
+        let start = state
+            .snapshots
+            .partition_point(|snapshot| snapshot.id.sequence <= sequence);
         Ok(HistoryPage {
             snapshots: state
                 .snapshots
-                .iter()
-                .filter(|snapshot| snapshot.batch.id.sequence > sequence)
-                .take(limit.min(self.shared.retention.max_snapshots))
-                .map(|snapshot| snapshot.batch.clone())
+                .range(start..)
+                .take(limit)
+                .cloned()
                 .collect(),
-            oldest_retained: state.snapshots.front().map(|snapshot| snapshot.batch.id),
-            latest_visible: state.source.as_ref().map(|(id, _)| *id),
+            oldest_retained: state.snapshots.front().map(|snapshot| snapshot.id),
+            latest_visible: state.snapshots.back().map(|snapshot| snapshot.id),
             max_evicted_sequence: state.max_evicted_sequence,
             retention_gap,
         })
