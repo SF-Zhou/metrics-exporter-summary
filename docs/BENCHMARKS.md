@@ -18,15 +18,19 @@ Linux is needed for meaningful `/proc` RSS and CPU measurements.
 ```sh
 cargo bench -p metrics-exporter-summary --bench recording --locked
 
-SUMMARY_BENCH_SAMPLES=1000000 \
+SUMMARY_BENCH_SAMPLES=1000000 SUMMARY_COMPRESSION_BLOCKS=256 \
   cargo bench -p metrics-exporter-summary --bench recording --locked
 ```
 
-`recording` measures one cached histogram handle on one thread, including the
-recurring compression work. It defaults to 100,000 observations and disables
-periodic collection. Output is text: throughput, record-call p50/p99/max, the
-final shutdown report and diagnostics. Check the report for loss as well as the
-reported speed; timing and latency-buffer bookkeeping contribute overhead.
+`recording` times a cached histogram handle on one producer thread, with
+100,000 observations and inline compression by default. Periodic collection is
+disabled. The benchmark reports all-call latency and a separate p50/p99 for
+calls that fill a buffer. The final shutdown verifies sample conservation.
+Per-call timing and latency storage contribute to the measured time.
+Use `SUMMARY_COMPRESSION_BLOCKS=1` to exercise a small shared pool. Check
+`compression_fallbacks` to see how often callers had to compress inline.
+A larger pool can absorb bursts but adds memory and a dedicated thread.
+Compare instrumented call latency separately from saturated throughput.
 
 ## Request instrumentation
 

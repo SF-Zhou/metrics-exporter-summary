@@ -38,7 +38,7 @@ crate description：
 | 分布输出 | `count / sum / min / p50 / p90 / p95 / p99 / max`；写入 ClickHouse 表时 `mean = sum / count` |
 | 分片 | 每个实际使用过的“指标序列 × OS 线程”一个分片，按需创建 |
 | 同步 | 每个 OS 线程在每个 recorder 中独享一个目录锁，sampler 分段换出活跃状态 |
-| 压缩 | 缓冲满时允许在记录线程、目录锁内压缩；采集后的最终归并在锁外完成 |
+| 压缩 | 默认同步压缩，可按 recorder 启用有界后台压缩，最终归并在目录锁外完成 |
 | 窗口 | 相邻采集轮次之间的增量窗口，边界允许有扫描偏差 |
 | 采集执行 | 一个进程内 sampler，定时及手动采集串行执行；支持关闭自动调度 |
 | 写出执行 | 一个 writer，对接一个 sink；批次不可变 |
@@ -238,11 +238,11 @@ latency.record(elapsed.as_nanos() as f64);
 2. 查找当前线程的 Producer。首次注册同时预留第一个分片，容量耗尽时不会残留空目录。
 3. 获取目录锁，复查生命周期。新分片通过原子计数申请全局额度，已有 Producer 无须再取注册表锁。
 4. 空分片第一次收到观测时把索引加入活跃队列。更新统计量并追加原始样本。
-5. 缓冲满时，在目录锁内完成必要的压缩，然后释放锁。
+5. 缓冲满时，若有空闲缓冲块就原地交换，把装满的块提交给后台线程。默认配置或池耗尽时同步压缩。
 
-第 5 步是明确的首版取舍：普通记录较轻，但触发压缩的调用可能排序、分配并使 sampler 等待，不承诺 record 恒定耗时。
+`compression_blocks` 默认 0，正值为单个 recorder 启用一个独立压缩线程。所有 Producer 共用固定数量的备用块，原始数据区共占 `compression_blocks × buffer_capacity × 8` 字节。每次提交消耗一个备用块。t-digest 消耗输入 Vec 后由后台线程补充池。没有可用块时业务线程直接压缩到独立摘要，累加 `compression_fallbacks`，无需等后台摘要可用。启用后一个活跃分片在同一窗口最多保留两个摘要，另需计算切窗期间的换出状态。
 
-不能简单地把旧缓冲取出、锁外压缩后合并回当前状态。在此期间 sampler 可能已经切窗，这会把旧窗口样本写入新窗口，或使 digest 与 count 不匹配。锁外压缩优化需要附加的窗口版本与在途任务归属协议，列入后续优化。
+后台任务携带所属窗口的摘要引用。sampler 换出状态后，后续写入使用新的摘要。sampler 完成全部换出和标量采样后向同一 FIFO 发送屏障，等此前的块处理完再归并。flush 与 shutdown 都经过该屏障。关闭时回收线程和备用块。队列调度和同步回退会影响摘要的合并顺序，因此分位数估计可能有细微差异。
 
 `record_many` 最多处理 64 次观测或填满一个缓冲便释放目录锁。每段按实际接受和拒绝的样本数累加诊断计数，时间复杂度为 O(n)。[HistogramFn API](https://docs.rs/metrics/latest/metrics/trait.HistogramFn.html)
 
@@ -607,7 +607,7 @@ collector 是另一进程，需要单独预算网络接收与解码、待处理 
 
 后端失败不能通过同一个 Recorder 递归记录失败指标。存储客户端或日志层若会再次产生 metrics，也需要隔离或重入保护。
 
-当前 sampler/writer 线程抑制通过本 recorder 产生的嵌套埋点；诊断通过独立计数读取。`Control::last_write_error()` 保留最近一次写入/flush 错误及时间，消息限制为 1024 个 Unicode 字符，即使重试恢复也保留，以便故障定位。Closed 时替换整个注册表以释放峰值 HashMap 容量；用户仍持有的 handle 和 snapshot 引用按各自所有权释放。
+当前 sampler、writer 及可选的压缩线程抑制通过本 recorder 产生的嵌套埋点；诊断通过独立计数读取。`Control::last_write_error()` 保留最近一次写入/flush 错误及时间，消息限制为 1024 个 Unicode 字符，即使重试恢复也保留，以便故障定位。Closed 时替换整个注册表以释放峰值 HashMap 容量；用户仍持有的 handle 和 snapshot 引用按各自所有权释放。
 
 ## 9. 算法与依赖选择
 

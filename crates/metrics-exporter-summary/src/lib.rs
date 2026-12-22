@@ -125,6 +125,7 @@
 #![warn(missing_docs)]
 
 mod clock;
+mod compression;
 mod config;
 mod control;
 mod diagnostics;

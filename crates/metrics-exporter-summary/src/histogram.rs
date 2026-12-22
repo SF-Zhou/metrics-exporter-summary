@@ -2,12 +2,11 @@ use crate::{
     diagnostics::add,
     registry::{is_suppressed, Series, Shared},
 };
-use hashbrown::HashMap;
 use metrics::HistogramFn;
 use parking_lot::Mutex;
 use std::{
     cell::RefCell,
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Weak,
@@ -24,7 +23,7 @@ thread_local! { static THREAD_STATE: RefCell<ThreadState> = RefCell::default(); 
 // keep a closed recorder's directory (or any of its buffers) alive.
 #[derive(Default)]
 struct ThreadState {
-    sessions: HashMap<Uuid, Weak<Producer>>,
+    sessions: BTreeMap<Uuid, Weak<Producer>>,
 }
 
 impl Drop for ThreadState {
@@ -138,6 +137,7 @@ pub(crate) struct Accumulator {
     // Sparse shards never allocate a digest. The sampler can compress their
     // tails together instead of constructing a digest per producer.
     pub digest: Option<Box<TDigest>>,
+    pub background: Option<crate::compression::Destination>,
     pub pending: Vec<f64>,
 }
 
@@ -149,13 +149,23 @@ impl Default for Accumulator {
             min: f64::INFINITY,
             max: f64::NEG_INFINITY,
             digest: None,
+            background: None,
             pending: Vec::new(),
         }
     }
 }
 
 impl Accumulator {
-    fn compress(&mut self, compression: usize) {
+    fn compress(&mut self, shared: &Shared) {
+        let compression = shared.config.digest_compression;
+        if let Some(compressor) = &shared.compressor {
+            if compressor.submit(&mut self.pending, &mut self.background, compression) {
+                return;
+            }
+            // Never lock a busy worker's digest from the producer. Merge
+            // the two partial digests once on the sampler, after the fence.
+            add(&shared.diagnostics.compression_fallbacks, 1);
+        }
         let digest = self
             .digest
             .get_or_insert_with(|| Box::new(TDigest::new_with_size(compression)));
@@ -220,7 +230,8 @@ impl HistogramHandle {
         Some(producer)
     }
 
-    #[inline]
+    // Specialize away the chunk loop for the single-value facade method.
+    #[inline(always)]
     fn record_values(&self, value: f64, mut remaining: usize) {
         if remaining == 0 || is_suppressed() {
             return;
@@ -266,11 +277,15 @@ impl HistogramHandle {
                 if state.pending.capacity() == 0 {
                     state.pending.reserve_exact(capacity);
                 }
-                state.pending.resize(state.pending.len() + accepted, value);
+                if accepted == 1 {
+                    state.pending.push(value);
+                } else {
+                    state.pending.resize(state.pending.len() + accepted, value);
+                }
                 state.min = state.min.min(value);
                 state.max = state.max.max(value);
                 if state.pending.len() == capacity {
-                    state.compress(self.shared.config.digest_compression);
+                    state.compress(&self.shared);
                 }
                 diagnostics
                     .accepted_histogram_samples

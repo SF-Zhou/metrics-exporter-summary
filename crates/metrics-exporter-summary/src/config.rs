@@ -9,6 +9,11 @@ pub struct Config {
     pub digest_compression: usize,
     /// Raw samples buffered in each thread/series shard before compression.
     pub buffer_capacity: usize,
+    /// Number of spare raw buffers shared by all producers for one background
+    /// compressor. Zero (default) compresses inline. When all blocks are busy,
+    /// recording falls back to inline compression without waiting for the worker.
+    /// Each spare holds `buffer_capacity` samples. Maximum 65,536 blocks.
+    pub compression_blocks: usize,
     /// Maximum logical instrument/label combinations, retained until shutdown.
     /// Defaults to 10,000. The retained-batch byte budget can reject registrations
     /// before this ceiling is reached; it is not a guaranteed usable capacity.
@@ -49,6 +54,7 @@ impl Default for Config {
             collect_interval: Some(Duration::from_secs(10)),
             digest_compression: 100,
             buffer_capacity: 32,
+            compression_blocks: 0,
             max_series: 10_000,
             max_shards: 200_000,
             max_descriptions: 10_000,
@@ -106,6 +112,16 @@ impl Config {
                 "queue_max_bytes must accommodate max_batch_bytes".into(),
             ));
         }
+        if self.compression_blocks > 65_536 {
+            return Err(BuildError(
+                "compression_blocks must not exceed 65536".into(),
+            ));
+        }
+        self.compression_blocks
+            .checked_mul(self.buffer_capacity)
+            .and_then(|n| n.checked_mul(size_of::<f64>()))
+            .filter(|&bytes| bytes <= isize::MAX as usize)
+            .ok_or_else(|| BuildError("compression pool size overflow".into()))?;
         if self.max_control_requests > 65_536 {
             return Err(BuildError(
                 "max_control_requests must not exceed 65536".into(),

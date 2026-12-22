@@ -394,6 +394,61 @@ fn each_active_shard_is_swapped_once_even_during_registration_and_exit() {
 }
 
 #[test]
+fn background_blocks_and_inline_tails_stay_in_their_own_window() {
+    for blocks in [1, 128] {
+        let (recorder, control, reader) = setup(Config {
+            buffer_capacity: 13,
+            compression_blocks: blocks,
+            ..Default::default()
+        });
+        let hist = metrics::with_local_recorder(&recorder, || metrics::histogram!("latency"));
+        for round in 1..=4 {
+            hist.record_many(round as f64, 501);
+            let report = control.flush(WAIT).unwrap();
+            assert!(report.is_success());
+            let batch = reader.get(report.target).unwrap();
+            let MetricValue::HistogramSummary {
+                count,
+                sum,
+                min,
+                max,
+                p99,
+                ..
+            } = batch.rows[0].value
+            else {
+                panic!()
+            };
+            assert_eq!(count, 501);
+            assert_eq!(sum, 501. * round as f64);
+            assert_eq!((min, max, p99), (round as f64, round as f64, round as f64));
+        }
+        if blocks == 128 {
+            assert_eq!(control.diagnostics().compression_fallbacks, 0);
+        }
+        let start = Barrier::new(5);
+        thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    start.wait();
+                    hist.record_many(5., 20_000);
+                });
+            }
+            start.wait();
+            for _ in 0..8 {
+                assert!(control.flush(WAIT).unwrap().is_success());
+            }
+        });
+        hist.record_many(6., 130);
+        assert!(control.shutdown(WAIT).unwrap().is_success());
+        assert_eq!(
+            histogram_totals(&reader),
+            (501 * 4 + 80_000 + 130, 5010. + 400_000. + 780.)
+        );
+        assert_eq!(control.diagnostics().active_shards, 0);
+    }
+}
+
+#[test]
 fn repeated_observations_account_for_every_rejection() {
     let (recorder, control, reader) = setup(Config {
         max_shards: 1,
@@ -1007,6 +1062,15 @@ fn describe_only_byte_budget_cannot_grow_with_dynamic_names() {
 #[test]
 fn invalid_limits_fail_before_starting_workers_or_allocating_control_queues() {
     for config in [
+        Config {
+            compression_blocks: 65_537,
+            ..Default::default()
+        },
+        Config {
+            compression_blocks: 128,
+            buffer_capacity: usize::MAX / 64,
+            ..Default::default()
+        },
         Config {
             max_control_requests: usize::MAX,
             ..Default::default()

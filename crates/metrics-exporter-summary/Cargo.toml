@@ -14,7 +14,6 @@ documentation = "https://docs.rs/metrics-exporter-summary"
 all-features = true
 
 [dependencies]
-hashbrown.workspace = true
 metrics-summary-core.workspace = true
 metrics.workspace = true
 tdigest.workspace = true
