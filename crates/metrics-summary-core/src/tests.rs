@@ -337,6 +337,18 @@ fn discovers_real_hostname_and_classifies_write_errors() {
 }
 
 #[test]
+fn label_vectors_require_unique_keys_in_any_order() {
+    let a = ("a".to_owned(), "one".to_owned());
+    let b = ("b".to_owned(), "two".to_owned());
+    let expected = Labels::from([a.clone(), b.clone()]);
+    for pairs in [vec![a.clone(), b.clone()], vec![b.clone(), a.clone()]] {
+        assert_eq!(Labels::try_from(pairs).unwrap(), expected);
+    }
+    assert!(Labels::try_from(vec![a.clone(), a.clone(), b.clone()]).is_err());
+    assert!(Labels::try_from(vec![a, b, ("a".into(), "three".into())]).is_err());
+}
+
+#[test]
 fn effective_labels_preserve_arbitrary_keys_and_only_fill_host_and_instance() {
     let source = batch().source;
     let limits = ValidationLimits::default();

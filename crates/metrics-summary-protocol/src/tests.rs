@@ -271,6 +271,33 @@ fn malformed_unknown_versions_kinds_missing_hostname_and_fields_rejected() {
     .is_err());
 }
 #[test]
+fn unordered_labels_decode_in_key_order_and_nonadjacent_duplicates_fail() {
+    let mut data = batch().into_data();
+    data.rows[0].labels = [
+        ("host".into(), "h".into()),
+        ("pod".into(), "a".into()),
+        ("区域".into(), "华东".into()),
+    ]
+    .into();
+    let expected = Batch::from(data);
+    let mut wire = request(&expected, AckPolicy::Enqueued);
+    wire.rows[0].labels.reverse();
+
+    let mut limits = ProtocolLimits::default();
+    limits.validation.max_batch_bytes = expected.estimated_bytes();
+    let bytes = encode_wire_request(&wire).unwrap();
+    let (decoded, _) = decode_request(&bytes, &limits).unwrap();
+    assert_eq!(decoded, expected);
+
+    wire.rows[0].labels.push(wire::Entry {
+        key: "区域".into(),
+        value: "华北".into(),
+    });
+    let bytes = encode_wire_request(&wire).unwrap();
+    let error = decode_request(&bytes, &ProtocolLimits::default()).unwrap_err();
+    assert_eq!(error.0, "duplicate key");
+}
+#[test]
 fn bounded_decode_preflights_rows_labels_and_encoded_size() {
     let request = request(&batch(), AckPolicy::Enqueued);
     let bytes = encode_wire_request(&request).unwrap();
