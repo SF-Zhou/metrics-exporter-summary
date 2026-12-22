@@ -409,7 +409,7 @@ fn collector_exports_self_metrics_directly_and_flushes_on_shutdown() {
         tcp_listen = (tcp.to_string())
         [self_metrics]
         enabled = true
-        interval_ms = 200
+        interval_ms = 1000
         instance = "self-test"
         [clickhouse]
         async_insert = true
@@ -486,20 +486,45 @@ fn collector_exports_self_metrics_directly_and_flushes_on_shutdown() {
     assert_eq!(diagnostics["inserted_groups"], 1);
     assert_eq!(counter("closing"), 0);
 
+    // A request rejected before reading the payload counts towards the
+    // rejection rate, but contributes no bytes or decode latency.
+    let url = format!("http://{http}/v1/batches");
+    let rejected = database.client.post(&url).send().unwrap();
+    assert_eq!(rejected.status(), 401);
+
+    // A complete empty batch still forms a group. It requires no database I/O.
+    let mut empty = Arc::unwrap_or_clone(batch).into_data();
+    empty.id.sequence += 1;
+    empty.rows.clear();
+    let empty = Arc::new(Batch::from(empty));
+    let empty_bytes = metrics_summary_protocol::encode_request(&empty, policy, &Default::default())
+        .unwrap()
+        .len();
+    remote(Endpoint::Http(url), policy)
+        .write(empty, Instant::now() + Duration::from_secs(10))
+        .unwrap();
+
     process.terminate();
     until(|| process.child.try_wait().unwrap().is_some());
     assert!(process.child.try_wait().unwrap().unwrap().success());
-    assert!(counter("closing") >= 1);
-    assert_eq!(counter("requests"), 2);
-    assert_eq!(counter("received_bytes"), 2 * bytes);
-    assert_eq!(counter("accepted_batches"), 1);
+    // DateTime only has second precision, so a closing sample wins ties.
+    let closing = database.query(&format!(
+        "SELECT argMax(val, tuple(TIMESTAMP, val)) FROM {}.counters \
+         WHERE instance='self-test' AND metricName='collector.closing'",
+        db.database
+    ));
+    assert_eq!(closing.trim(), "1");
+    assert_eq!(counter("requests"), 4);
+    assert_eq!(counter("received_bytes"), 2 * bytes + empty_bytes);
+    assert_eq!(counter("accepted_batches"), 2);
     assert_eq!(counter("duplicate_requests"), 1);
+    assert_eq!(counter("rejected_requests"), 1);
     for (name, expected) in [
-        ("request_duration_ns", "2"),
+        ("request_duration_ns", "3"),
         ("write_duration_ns", "1"),
-        ("group_batches", "1"),
-        ("group_rows", "1"),
-        ("group_wait_ns", "1"),
+        ("group_batches", "2"),
+        ("group_rows", "2"),
+        ("group_wait_ns", "2"),
     ] {
         let sql = format!(
             "SELECT sum(count) FROM {}.distributions \

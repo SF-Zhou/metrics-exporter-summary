@@ -110,7 +110,10 @@ fn self_metrics_interval_is_validated_without_connecting() {
         &format!("{config}\ninstance = \"\""),
         Some("source.instance"),
     );
-    for invalid in [0, 86_400_001] {
+    for valid in [1_000, 86_400_000] {
+        check_config(&format!("{config}\ninterval_ms = {valid}"), None);
+    }
+    for invalid in [0, 1, 999, 86_400_001] {
         check_config(
             &format!("{config}\ninterval_ms = {invalid}"),
             Some("interval_ms"),

@@ -177,9 +177,13 @@ async fn ingest(State(collector): State<Collector>, request: Request) -> Respons
     {
         Ok(Ok(body)) => body,
         Ok(Err(_)) => {
-            return (StatusCode::PAYLOAD_TOO_LARGE, "encoded body limit exceeded").into_response()
+            collector.record_rejection();
+            return (StatusCode::PAYLOAD_TOO_LARGE, "encoded body limit exceeded").into_response();
         }
-        Err(_) => return (StatusCode::REQUEST_TIMEOUT, "body receive timeout").into_response(),
+        Err(_) => {
+            collector.record_rejection();
+            return (StatusCode::REQUEST_TIMEOUT, "body receive timeout").into_response();
+        }
     };
     reply(collector.receive(body, deadline).await)
 }

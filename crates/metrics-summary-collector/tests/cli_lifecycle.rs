@@ -134,7 +134,7 @@ async fn stalled_self_metrics_sink_allows_admission_and_clean_shutdown() {
             shutdown_timeout_ms = 3000
             [self_metrics]
             enabled = true
-            interval_ms = 100
+            interval_ms = 1000
             [clickhouse]
             endpoint = "http://{endpoint}"
         "#

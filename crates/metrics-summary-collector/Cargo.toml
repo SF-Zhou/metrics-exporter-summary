@@ -16,11 +16,12 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = ["http", "self-metrics"]
-self-metrics = ["dep:metrics-exporter-summary"]
+self-metrics = ["dep:metrics-exporter-summary", "dep:once_cell"]
 http = ["dep:axum", "dep:hyper", "dep:hyper-util", "dep:tower"]
 tcp = []
 [dependencies]
 metrics-exporter-summary = { workspace = true, optional = true }
+once_cell = { version = "1.21.4", optional = true }
 metrics-summary-core.workspace = true
 metrics-summary-protocol.workspace = true
 metrics-summary-sink-clickhouse.workspace = true

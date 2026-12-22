@@ -93,8 +93,8 @@ impl FileConfig {
             if !cfg!(feature = "self-metrics") {
                 return Err("rebuild with feature self-metrics to enable self-monitoring".into());
             }
-            if !(1..=86_400_000).contains(&self.self_metrics.interval_ms) {
-                return Err("self_metrics.interval_ms must be in 1..=86400000".into());
+            if !(1_000..=86_400_000).contains(&self.self_metrics.interval_ms) {
+                return Err("self_metrics.interval_ms must be in 1000..=86400000".into());
             }
             metrics_summary_core::Source::new(env!("CARGO_PKG_NAME"), &self.self_metrics.instance)?;
         }

@@ -118,6 +118,7 @@ async fn handle(
             result=tokio::time::timeout_at(tokio::time::Instant::from_std(deadline),socket.read_u32())=>result.map_err(|_|std::io::Error::new(std::io::ErrorKind::TimedOut,"frame deadline"))?? as usize,
         };
         if length > collector.config().max_encoded_bytes {
+            collector.record_rejection();
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "frame too large",
@@ -129,6 +130,7 @@ async fn handle(
             .clone()
             .try_acquire_owned()
             .map_err(|_| {
+                collector.record_rejection();
                 std::io::Error::new(std::io::ErrorKind::WouldBlock, "request budget exhausted")
             })?;
         let mut body = vec![0; length];
@@ -137,7 +139,13 @@ async fn handle(
             socket.read_exact(&mut body),
         )
         .await
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "frame deadline"))??;
+        .unwrap_or_else(|_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "frame deadline",
+            ))
+        })
+        .inspect_err(|_| collector.record_rejection())?;
         let ack = collector.receive(body, deadline).await;
         let bytes = metrics_summary_protocol::encode_ack(&ack).map_err(|error| {
             std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
