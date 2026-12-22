@@ -351,6 +351,42 @@ fn tcp_ack_loss_reconnect_reuses_exact_bytes_and_ids() {
     assert!(sink.retry.is_none());
     server.join().unwrap();
 }
+
+#[test]
+fn tcp_reused_connection_refreshes_timeouts_and_accepts_split_acks() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_nodelay(true).unwrap();
+        handshake(&mut stream);
+        for _ in 0..2 {
+            let (batch, policy) = metrics_summary_protocol::decode_request(
+                &frame(&mut stream),
+                &ProtocolLimits::default(),
+            )
+            .unwrap();
+            let body = encode_ack(&ack(Some(batch.id), policy, Status::Ok, "")).unwrap();
+            let len = (body.len() as u32).to_be_bytes();
+            for part in [&len[..2], &len[2..], &body[..1], &body[1..]] {
+                stream.write_all(part).unwrap();
+            }
+        }
+    });
+    let mut sink = RemoteSink::new(RemoteConfig::new(Endpoint::Tcp(address))).unwrap();
+    sink.write(batch(), deadline()).unwrap();
+
+    // Clear the previous frame's timeouts so a stale setting cannot mask a missed refresh.
+    let stream = sink.stream.as_ref().unwrap();
+    stream.set_read_timeout(None).unwrap();
+    stream.set_write_timeout(None).unwrap();
+    sink.write(batch(), deadline()).unwrap();
+    let stream = sink.stream.as_ref().unwrap();
+    assert!(stream.read_timeout().unwrap().is_some());
+    assert!(stream.write_timeout().unwrap().is_some());
+    server.join().unwrap();
+}
+
 #[test]
 fn tcp_slow_trickle_obeys_total_deadline() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
