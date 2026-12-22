@@ -213,6 +213,12 @@ fn recorder_http_tcp_both_ack_policies_and_retry_identity_reach_real_clickhouse(
     // Replay within this collector's live dedup cache must not issue another write.
     let source = Source::new("retry-e2e", "synthetic-instance").unwrap();
     let actual_hostname = source.hostname.clone();
+    // Keep replay data within the table TTL and distinct from the insertion time.
+    let replay_seconds: i64 = database
+        .query("SELECT toUnixTimestamp(now() - INTERVAL 1 DAY)")
+        .trim()
+        .parse()
+        .unwrap();
     let replay = Arc::new(Batch {
         model_version: MODEL_VERSION,
         id: BatchId {
@@ -220,7 +226,7 @@ fn recorder_http_tcp_both_ack_policies_and_retry_identity_reach_real_clickhouse(
             sequence: 1,
         },
         source,
-        timestamp: 1_790_000_001_123_456_789,
+        timestamp: replay_seconds * 1_000_000_000 + 123_456_789,
         duration_ns: 1_000_000_000,
         rows: vec![
             Row {
@@ -351,7 +357,7 @@ fn recorder_http_tcp_both_ack_policies_and_retry_identity_reach_real_clickhouse(
             "SELECT toUnixTimestamp(TIMESTAMP) FROM {}.counters WHERE metricName = 'replayed.requests' AND uid = 'alpha'",
             database.config.database
         )).trim(),
-        "1790000001"
+        replay_seconds.to_string()
     );
     // Storage has no batch identity: a repeated physical insert is visible.
     ClickHouseBatchWriter::new(database.config.clone())
