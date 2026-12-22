@@ -104,6 +104,7 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![warn(missing_docs)]
 
+use bytes::Bytes;
 use metrics_summary_core::{Batch, CommitOutcome, CompletionBoundary, ErrorKind, Sink, WriteError};
 use metrics_summary_protocol::{decode_ack, encode_request, validate_ack, Status, MAX_ACK_BYTES};
 pub use metrics_summary_protocol::{AckPolicy, ProtocolLimits};
@@ -115,7 +116,7 @@ use std::{
     net::{SocketAddr, TcpStream},
 };
 use std::{
-    sync::Arc,
+    sync::{Arc, Weak},
     time::{Duration, Instant},
 };
 
@@ -224,8 +225,13 @@ fn remaining(deadline: Instant) -> Result<Duration, WriteError> {
 /// Move the sink into the recorder to keep network I/O and blocking HTTP client
 /// destruction on its dedicated writer thread. Direct callers must likewise
 /// use and drop it outside an asynchronous runtime worker.
+///
+/// After a retryable failure the sink may retain one encoded request, bounded
+/// by [`ProtocolLimits::max_encoded_bytes`], until the next write or flush.
+/// Reuse requires the same immutable [`Arc<Batch>`] allocation.
 pub struct RemoteSink {
     config: RemoteConfig,
+    retry: Option<(Weak<Batch>, Bytes)>,
     #[cfg(feature = "http")]
     client: Option<reqwest::blocking::Client>,
     #[cfg(feature = "tcp")]
@@ -298,6 +304,7 @@ impl RemoteSink {
         }
         Ok(Self {
             config,
+            retry: None,
             #[cfg(feature = "http")]
             client: None,
             #[cfg(feature = "tcp")]
@@ -308,7 +315,7 @@ impl RemoteSink {
     fn http(
         &mut self,
         endpoint: &str,
-        body: Vec<u8>,
+        body: Bytes,
         deadline: Instant,
     ) -> Result<Vec<u8>, WriteError> {
         if self.client.is_none() {
@@ -498,24 +505,33 @@ impl RemoteSink {
         }
         attempt
     }
-}
-impl Sink for RemoteSink {
-    fn write(&mut self, batch: Arc<Batch>, deadline: Instant) -> Result<(), WriteError> {
-        if Instant::now() >= deadline {
-            return Err(error(
-                ErrorKind::Timeout,
-                CommitOutcome::NotCommitted,
-                "deadline elapsed before sending",
-            ));
+    fn request_body(&mut self, batch: &Arc<Batch>) -> Result<Bytes, WriteError> {
+        // The weak reference keeps the allocation identity unique without
+        // retaining the model. Batch IDs alone cannot establish equal content.
+        if let Some((previous, bytes)) = self.retry.take() {
+            if previous
+                .upgrade()
+                .is_some_and(|old| Arc::ptr_eq(&old, batch))
+            {
+                return Ok(bytes);
+            }
         }
-        let deadline = deadline.min(Instant::now() + self.config.request_timeout);
-        let body = encode_request(&batch, self.config.ack_policy, &self.config.limits)
-            .map_err(|e| permanent(e.to_string()))?;
+        encode_request(batch, self.config.ack_policy, &self.config.limits)
+            .map(Bytes::from)
+            .map_err(|e| permanent(e.to_string()))
+    }
+
+    fn transmit(
+        &mut self,
+        batch: &Batch,
+        body: &Bytes,
+        deadline: Instant,
+    ) -> Result<(), WriteError> {
         let response = match self.config.endpoint.clone() {
             #[cfg(feature = "http")]
-            Endpoint::Http(endpoint) => self.http(&endpoint, body, deadline)?,
+            Endpoint::Http(endpoint) => self.http(&endpoint, body.clone(), deadline)?,
             #[cfg(feature = "tcp")]
-            Endpoint::Tcp(addr) => self.tcp(addr, &body, deadline)?,
+            Endpoint::Tcp(addr) => self.tcp(addr, body, deadline)?,
         };
         let ack = decode_ack(&response)
             .map_err(|e| error(ErrorKind::Permanent, CommitOutcome::Unknown, e.to_string()))?;
@@ -555,7 +571,26 @@ impl Sink for RemoteSink {
         validate_ack(&ack, batch.id, self.config.ack_policy)
             .map_err(|e| error(ErrorKind::Permanent, CommitOutcome::Unknown, e.to_string()))
     }
+}
+impl Sink for RemoteSink {
+    fn write(&mut self, batch: Arc<Batch>, deadline: Instant) -> Result<(), WriteError> {
+        if Instant::now() >= deadline {
+            return Err(error(
+                ErrorKind::Timeout,
+                CommitOutcome::NotCommitted,
+                "deadline elapsed before sending",
+            ));
+        }
+        let deadline = deadline.min(Instant::now() + self.config.request_timeout);
+        let body = self.request_body(&batch)?;
+        let result = self.transmit(&batch, &body, deadline);
+        if result.as_ref().is_err_and(|e| e.is_retryable()) && Arc::strong_count(&batch) > 1 {
+            self.retry = Some((Arc::downgrade(&batch), body));
+        }
+        result
+    }
     fn flush(&mut self, deadline: Instant) -> Result<(), WriteError> {
+        self.retry = None;
         if Instant::now() >= deadline {
             Err(error(
                 ErrorKind::Timeout,

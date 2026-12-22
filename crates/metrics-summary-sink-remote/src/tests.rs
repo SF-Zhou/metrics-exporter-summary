@@ -356,7 +356,14 @@ fn tcp_ack_loss_reconnect_reuses_exact_bytes_and_ids() {
     let error = sink.write(b.clone(), deadline()).unwrap_err();
     assert_eq!(error.outcome, CommitOutcome::Unknown);
     assert!(error.is_retryable());
+    let (previous, encoded) = sink.retry.as_ref().unwrap();
+    assert!(Arc::ptr_eq(&previous.upgrade().unwrap(), &b));
+    let retained = encoded.clone();
+    let retry = sink.request_body(&b).unwrap();
+    assert_eq!(retained.as_ptr(), retry.as_ptr());
+    sink.retry = Some((Arc::downgrade(&b), retry));
     sink.write(b, deadline()).unwrap();
+    assert!(sink.retry.is_none());
     server.join().unwrap();
 }
 #[cfg(feature = "tcp")]
@@ -383,4 +390,16 @@ fn tcp_slow_trickle_obeys_total_deadline() {
         .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Timeout);
     server.join().unwrap();
+}
+
+#[cfg(feature = "http")]
+#[test]
+fn same_id_on_another_allocation_cannot_reuse_stale_bytes() {
+    let b = batch();
+    let same_id = Arc::new((*b).clone());
+    let mut sink = sink("http://127.0.0.1:1/v1/batches".into());
+    let stale = Bytes::from_static(b"stale");
+    sink.retry = Some((Arc::downgrade(&b), stale.clone()));
+    assert_ne!(sink.request_body(&same_id).unwrap(), stale);
+    assert!(sink.retry.is_none());
 }

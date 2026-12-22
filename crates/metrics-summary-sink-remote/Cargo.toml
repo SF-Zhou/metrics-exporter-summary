@@ -19,6 +19,7 @@ default = ["http"]
 http = ["dep:reqwest", "dep:url"]
 tcp = []
 [dependencies]
+bytes.workspace = true
 metrics-summary-core.workspace = true
 metrics-summary-protocol.workspace = true
 reqwest = { workspace = true, optional = true }
