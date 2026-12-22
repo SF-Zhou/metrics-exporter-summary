@@ -225,6 +225,10 @@ fn collect(runtime: &Runtime, previous_finished: &mut Instant, losses: &mut Loss
     if let Some(compressor) = &shared.compressor {
         compressor.fence();
     }
+    let id = BatchId {
+        source_session_id: shared.session,
+        sequence: epoch + 1,
+    };
     for series in &series {
         let Some(shards) = series
             .histogram_index
@@ -238,6 +242,7 @@ fn collect(runtime: &Runtime, previous_finished: &mut Instant, losses: &mut Loss
         match summarize(std::mem::take(shards), shared.config.digest_compression) {
             Ok(value) => rows.push(series.row(value)),
             Err(count) => {
+                losses.last_loss_sequence = id.sequence;
                 losses.rows = losses.rows.saturating_add(1);
                 losses.samples = losses.samples.saturating_add(count);
                 add(&shared.diagnostics.dropped_rows, 1);
@@ -247,10 +252,6 @@ fn collect(runtime: &Runtime, previous_finished: &mut Instant, losses: &mut Loss
         }
     }
     rows.sort_unstable_by_key(|row| row.metric_id);
-    let id = BatchId {
-        source_session_id: shared.session,
-        sequence: epoch + 1,
-    };
     // Finish this logical observation window after scanning and summarizing.
     // Use a monotonic clock for its span; wall-clock adjustments only affect
     // the timestamp. Advance even when publication later drops this batch.

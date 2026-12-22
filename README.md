@@ -230,7 +230,9 @@ to ClickHouse, including for TCP-only deployments. See the
 - `Enqueued` ACK means the collector owns the admitted batch in memory.
   `ClickHouseConfirmed` waits for all required table inserts. A flush report names
   its boundary and retains known local losses; `Ok(report)` alone does not mean
-  lossless success. Check `report.is_success()`.
+  lossless success. Check `report.is_success()` for cumulative delivery.
+  For recovery monitoring, `report.target_succeeded` covers only the target
+  collection and its sink flush.
 - Timeouts do not prove a write was cancelled. Retries preserve original IDs and
   contents. The existing MergeTree tables contain no source-row identity, so retries
   after an unknown outcome or partial write can create duplicate rows. Collector

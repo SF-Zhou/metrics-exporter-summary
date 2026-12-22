@@ -81,7 +81,6 @@ impl Reporter {
 
 fn run(collector: &Collector, control: Control, stop: mpsc::Receiver<Instant>, interval: Duration) {
     let mut next = Instant::now() + interval;
-    let mut previous_losses = (0, 0, 0, 0);
     let mut healthy = true;
     loop {
         let final_deadline = match stop.recv_timeout(next.saturating_duration_since(Instant::now()))
@@ -95,18 +94,9 @@ fn run(collector: &Collector, control: Control, stop: mpsc::Receiver<Instant>, i
             Some(deadline) => control.shutdown(deadline.saturating_duration_since(Instant::now())),
             None => control.flush(TIMEOUT),
         };
-        // A flush report includes earlier windows. Only count new failures.
-        let success = result.is_ok_and(|report| {
-            let losses = (
-                report.failed_batches,
-                report.dropped_batches,
-                report.dropped_rows,
-                report.dropped_histogram_samples,
-            );
-            let clean = losses == previous_losses && report.sink_flush_error.is_none();
-            previous_losses = losses;
-            clean
-        });
+        // A timed-out write can finish late. Judge the current window by its
+        // own outcome even if an earlier report never reached this thread.
+        let success = result.is_ok_and(|report| report.target_succeeded);
         if healthy && !success {
             tracing::warn!("self-metrics export failed or timed out");
         } else if !healthy && success {

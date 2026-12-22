@@ -32,6 +32,11 @@ pub enum Lifecycle {
 pub struct FlushReport {
     /// Last collection included in this completion barrier.
     pub target: BatchId,
+    /// Whether this specific window reached the sink's completion boundary
+    /// without collection loss and the barrier flush succeeded. Useful for
+    /// detecting recovery after a timeout. Use [`Self::is_success`] to check
+    /// delivery of all windows through this target.
+    pub target_succeeded: bool,
     /// The sink's fixed success boundary, not necessarily durable storage.
     pub completion_boundary: CompletionBoundary,
     /// Complete collection rounds through the target, including empty rounds.

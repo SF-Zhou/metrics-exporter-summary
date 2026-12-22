@@ -307,6 +307,8 @@ sampler 在目录锁内确定活跃队列长度之前读取退出标记。仅当
 
 控制面另有 `max_control_requests` 上限，涵盖 sampler 队列和 writer 屏障等待者；无法准入时返回 Busy。调用方超时不会取消已准入工作，相关请求直到后台完成前仍占用名额，不因短超时重试绕过预算。关闭操作只有一个独立共享 ticket，重复 shutdown 等待同一次结果。完成历史使用累计损失及有序屏障，不永久保存逐轮 tombstone。`Ok(FlushReport)` 仅表示屏障已完成，调用者必须检查 `is_success()` 和确认边界；超时错误携带可用的目标 ID 与未确认批次数。
 
+采集器和写入器各自记录最近一次损失所在的窗口序号。屏障按序检查这两个序号和本次 sink flush 的结果，生成 `target_succeeded`。Collector 据此判断当前窗口是否恢复上报，即使上一窗口超时后才发生丢失，累计报告仍保留这次丢失。
+
 flush 成功的边界由所选 sink 及 ACK 策略决定，并在报告中注明。内存模式表示 snapshot 已发布；直写或 `ClickHouseConfirmed` 表示插入已确认；`Enqueued` 表示 collector 已取得批次所有权并纳入有界队列，不等待其后续数据库写入，也无法报告 ACK 之后发生在 collector 的丢失。首版不另提供远端持久化 flush RPC。
 
 `shutdown(timeout)` 是显式关闭流程：

@@ -930,6 +930,7 @@ fn aggregate_overflow_discards_only_the_invalid_summary_and_accounts_samples() {
     });
     let report = control.flush(WAIT).unwrap();
     assert!(!report.is_success());
+    assert!(!report.target_succeeded);
     assert_eq!(report.dropped_rows, 1);
     assert_eq!(report.dropped_histogram_samples, 2);
     assert_eq!(report.dropped_batches, 0);
@@ -937,7 +938,9 @@ fn aggregate_overflow_discards_only_the_invalid_summary_and_accounts_samples() {
     let batch = reader.get(report.target).unwrap();
     assert_eq!(batch.rows.len(), 1);
     assert_eq!(batch.rows[0].name.as_ref(), "healthy");
-    control.shutdown(WAIT).unwrap();
+    let recovered = control.shutdown(WAIT).unwrap();
+    assert!(recovered.target_succeeded);
+    assert!(!recovered.is_success());
 }
 
 #[test]
