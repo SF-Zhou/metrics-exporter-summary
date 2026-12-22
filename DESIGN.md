@@ -215,12 +215,12 @@ latency.record(elapsed.as_nanos() as f64);
 
 为兼容使用 `metrics` 的依赖库，首版完整实现三类 instrument，不静默将 Counter / Gauge 变成 no-op。
 
-- Counter 内部输出本采集窗口的 `delta_value u64`，每窗口增量限制在 `0..=i64::MAX`，写入 `counters.val Int64`。`increment(n)` 加入待采集增量，sampler 在序列锁内取走并清零该增量；空窗口输出 0。内部保留逻辑累计值，仅用于 `absolute(v)` 的单调基线及溢出检查：新绝对值高于当前累计值时，只把差额加入本窗口，重复或乱序较小值不重复计数。这个基线不作为指标数值上报。[CounterFn API](https://docs.rs/metrics/latest/metrics/trait.CounterFn.html)
+- Counter 内部输出本采集窗口的 `delta_value u64`，每窗口增量限制在 `0..=i64::MAX`，写入 `counters.val Int64`。`increment(n)` 加入待采集增量，sampler 原子取走并清零该增量；空窗口输出 0。内部保留逻辑累计值，仅用于 `absolute(v)` 的单调基线及溢出检查：新绝对值高于当前累计值时，只把差额加入本窗口，重复或乱序较小值不重复计数。这个基线不作为指标数值上报。[CounterFn API](https://docs.rs/metrics/latest/metrics/trait.CounterFn.html)
 - Gauge 保存每序列一个 `i64` 进程级逻辑值；`set / increment / decrement` 线性化更新。各线程独立值的相加或平均不能替代这些语义。首版每轮输出已初始化 Gauge 的当前值，即使值未变化。[GaugeFn API](https://docs.rs/metrics/latest/metrics/trait.GaugeFn.html)
 - Counter 拒绝窗口增量超出 Int64 或逻辑累计值超出 UInt64 的整次更新，保留旧值。Gauge 的 metrics 接口接收 f64，拒绝非有限数、小数及超出 Int64 范围的输入；转换为整数后执行 checked 加减，避免大于 2^53 后逐次加一丢失精度。非法更新保留旧值，首次非法更新后仍为未初始化。无效输入及算术溢出分别计入诊断。
 - CounterDelta 与 HistogramSummary 都是窗口增量，采集后清空待上报状态。Gauge 是时点采样，跨窗口保留当前值；否则跨窗口完成的请求会把 in-flight Gauge 减成负数。不能使用同一查询规则处理三者。
 
-首版 Counter/Gauge 使用每序列独立的小锁，在锁内检查 Running 并更新，sampler 在同一锁下采样，确保最终采集与写入同步。以后替换为纯原子实现时，仍需等效的关闭屏障；单独在原子更新前检查一次 Running 不足以保证 shutdown 正确。
+通用 Counter/Gauge 常态走单字原子 CAS 快路径；遇到 `absolute`、累计值跨过快路径安全余量、Gauge 触及 `Int64` 端点或算术溢出时，单向封条切入每序列独立的慢路径小锁。最终采集在观测到 `Closing` 并释放注册表锁后，先封条再读取各标量，使并发 CAS 更新与关闭屏障严格线性化，且不阻塞调用方的 `shutdown` 超时或最后句柄析构。
 
 ### 4.4 预绑定操作指标
 
@@ -265,7 +265,7 @@ latency.record(elapsed.as_nanos() as f64);
 
 为了降低扫描偏差，先完成本轮的状态交接，再做昂贵的整体归并。临时状态、替换状态和归并内存都纳入资源预算。
 
-Counter/Gauge 在同一扫描阶段获取各自的序列锁。Counter 原子取走并清零待上报增量，Gauge 读取且保留当前值。清空发生在采集时，而非确认写入时；队列满或最终写入失败也不把旧窗口数据补入下一轮。
+Counter/Gauge 在同一扫描阶段采样（终态轮次先封条再读取）。Counter 原子取走并清零待上报增量，Gauge 读取且保留当前值。清空发生在采集时，而非确认写入时；队列满或最终写入失败也不把旧窗口数据补入下一轮。
 
 Producer 清单冻结后首次注册的线程从下一轮开始采集。空窗口只需查看各目录的活跃队列和退出标记。
 

@@ -180,6 +180,12 @@ impl Shared {
             self.lifecycle
                 .compare_exchange(RUNNING, CLOSING, Ordering::AcqRel, Ordering::Acquire);
     }
+    pub fn seal_scalars(&self) {
+        let series: Vec<_> = self.registry.lock().series.values().cloned().collect();
+        for series in series {
+            series.scalar.seal();
+        }
+    }
     pub fn finish(&self) {
         let registry = std::mem::take(&mut *self.registry.lock());
         // Also synchronize a failure shutdown with in-progress shard reservations.
@@ -602,7 +608,7 @@ impl Recorder for SummaryRecorder {
         self.describe(MetricKind::Histogram, key, unit, description);
     }
     fn register_counter(&self, key: &Key, _: &Metadata<'_>) -> Counter {
-        self.register(Scalar::Counter(Mutex::default()), key)
+        self.register(Scalar::counter(), key)
             .map(|series| {
                 Counter::from_arc(Arc::new(ScalarHandle {
                     shared: self.shared.clone(),
@@ -612,7 +618,7 @@ impl Recorder for SummaryRecorder {
             .unwrap_or_else(Counter::noop)
     }
     fn register_gauge(&self, key: &Key, _: &Metadata<'_>) -> Gauge {
-        self.register(Scalar::Gauge(Mutex::default()), key)
+        self.register(Scalar::gauge(), key)
             .map(|series| {
                 Gauge::from_arc(Arc::new(ScalarHandle {
                     shared: self.shared.clone(),

@@ -207,6 +207,9 @@ impl Runtime {
         add(&self.shared.diagnostics.worker_panics, 1);
         self.shared.close_admission();
         self.queue.abort(&self.shared);
+        // A failed sampler can skip the final collection. Close the atomic
+        // update paths before publishing CLOSED, even for retained handles.
+        self.shared.seal_scalars();
         self.shared.finish();
         for ticket in self.tickets.lock().iter().filter_map(Weak::upgrade) {
             ticket.complete(Err(ControlError::WorkerFailed));

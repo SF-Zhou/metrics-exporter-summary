@@ -29,6 +29,7 @@ pub(crate) fn run(runtime: Arc<Runtime>, commands: Receiver<Command>) {
                 }
             }
             let ticket = runtime.ensure_shutdown();
+            runtime.shared.seal_scalars();
             let target = collect(&runtime, &mut previous_finished, &mut losses);
             ticket.set_target(target);
             runtime.queue.barrier(Work::Barrier {

@@ -100,3 +100,47 @@ fn prebound_operation_guard_does_not_allocate_below_compression_threshold() {
     assert_eq!(control.diagnostics().accepted_histogram_samples, 17);
     assert!(control.shutdown_default().unwrap().is_success());
 }
+
+#[test]
+fn cached_scalar_handles_do_not_allocate() {
+    let (sink, reader) = MemorySink::new(Retention::default()).unwrap();
+    let (recorder, control) = Builder::for_service("zero-alloc", "worker")
+        .unwrap()
+        .config(Config {
+            collect_interval: None,
+            ..Default::default()
+        })
+        .build(sink)
+        .unwrap();
+    let (counter, gauge) = metrics::with_local_recorder(&recorder, || {
+        (
+            metrics::counter!("scalar.c", "op" => "put"),
+            metrics::gauge!("scalar.g", "op" => "put"),
+        )
+    });
+    counter.increment(1);
+    gauge.set(1.0);
+    reset_violation_count();
+    assert_no_alloc(|| {
+        for i in 0..64u64 {
+            counter.increment(1);
+            counter.increment(0);
+            gauge.set((i & 3) as f64);
+            gauge.increment(1.0);
+            gauge.decrement(1.0);
+            gauge.set(1.0);
+        }
+    });
+    assert_eq!(violation_count(), 0);
+    let report = control.shutdown_default().unwrap();
+    assert!(report.is_success());
+    let rows = &reader.get(report.target).unwrap().rows;
+    assert_eq!(
+        rows[0].value,
+        metrics_exporter_summary::MetricValue::CounterDelta { delta_value: 65 }
+    );
+    assert_eq!(
+        rows[1].value,
+        metrics_exporter_summary::MetricValue::GaugeSnapshot { current_value: 1 }
+    );
+}
