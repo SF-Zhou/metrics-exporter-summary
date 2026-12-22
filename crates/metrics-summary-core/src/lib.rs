@@ -78,11 +78,13 @@
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
     fmt,
+    hash::{BuildHasher, RandomState},
     mem::size_of,
     sync::{Arc, OnceLock},
     time::Instant,
@@ -249,10 +251,31 @@ impl Batch {
     /// Additional consumers with identical limits can skip the scan. Different
     /// limits always trigger full validation, even for a previously accepted batch.
     pub fn validate(&self, limits: &ValidationLimits) -> Result<(), ValidationError> {
+        self.validate_cached(limits, || self.data.validate(limits))
+    }
+
+    /// Runs the same checks as [`Self::validate`] on a local recorder's batch.
+    ///
+    /// Always uses foldhash for trusted registry data. Use [`Self::validate`]
+    /// for batches received from other sources.
+    #[cfg(feature = "recorder")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "recorder")))]
+    pub fn validate_for_recorder(&self, limits: &ValidationLimits) -> Result<(), ValidationError> {
+        self.validate_cached(limits, || {
+            self.data
+                .validate_with::<foldhash::fast::RandomState>(limits)
+        })
+    }
+
+    fn validate_cached(
+        &self,
+        limits: &ValidationLimits,
+        check: impl FnOnce() -> Result<usize, ValidationError>,
+    ) -> Result<(), ValidationError> {
         if self.checked.get().is_some_and(|v| &v.limits == limits) {
             return Ok(());
         }
-        let bytes = self.data.validate(limits)?;
+        let bytes = check()?;
         self.checked.get_or_init(|| Validation {
             limits: limits.clone(),
             bytes,
@@ -320,6 +343,13 @@ impl BatchData {
     /// field. Every signed timestamp and unsigned duration is valid, including a
     /// zero duration; wall-clock ordering is intentionally unrestricted.
     fn validate(&self, limits: &ValidationLimits) -> Result<usize, ValidationError> {
+        self.validate_with::<RandomState>(limits)
+    }
+
+    fn validate_with<S: BuildHasher + Default>(
+        &self,
+        limits: &ValidationLimits,
+    ) -> Result<usize, ValidationError> {
         if self.model_version != MODEL_VERSION {
             return Err(ValidationError::new(
                 "model_version",
@@ -352,8 +382,9 @@ impl BatchData {
         // Sampler rows are already sorted by ID, possibly with gaps. Fall back
         // to the set for other orders and report errors in the original row order.
         let increasing = self.rows.is_sorted_by(|a, b| a.metric_id < b.metric_id);
-        let mut ids = (!increasing).then(|| HashSet::with_capacity(self.rows.len()));
-        let mut identities = HashSet::with_capacity(self.rows.len());
+        let mut ids =
+            (!increasing).then(|| HashSet::with_capacity_and_hasher(self.rows.len(), S::default()));
+        let mut identities = HashSet::with_capacity_and_hasher(self.rows.len(), S::default());
         for row in &self.rows {
             row.validate(limits)?;
             if ids.as_mut().is_some_and(|ids| !ids.insert(row.metric_id)) {

@@ -538,6 +538,39 @@ fn counters_and_gauges_cannot_share_scalar_storage_identity() {
 }
 
 #[test]
+#[cfg(feature = "recorder")]
+fn recorder_validation_checks_effective_identity_before_caching() {
+    let limits = ValidationLimits::default();
+    let mut data = batch();
+    data.rows[0].value = MetricValue::CounterDelta { delta_value: 1 };
+    data.rows.push(Row {
+        metric_id: 3,
+        labels: effective_labels(&data.source, &Labels::default(), &limits).unwrap(),
+        value: MetricValue::GaugeSnapshot { current_value: 2 },
+        ..data.rows[0].clone()
+    });
+    let invalid = Batch::from(data);
+    let error = invalid.validate_for_recorder(&limits).unwrap_err();
+    assert_eq!(error.field, "rows.labels");
+    assert!(invalid.checked.get().is_none());
+    assert_eq!(invalid.validate(&limits).unwrap_err(), error);
+
+    let mut data = invalid.into_data();
+    data.rows[1].labels = data.rows[1].labels.with("route".into(), "/api".into());
+    let batch = Batch::from(data);
+    let bytes = batch.estimated_bytes();
+    batch.validate_for_recorder(&limits).unwrap();
+    assert_eq!(batch.checked.get().unwrap().bytes, bytes);
+    batch.validate(&limits).unwrap();
+    let strict = ValidationLimits {
+        max_batch_bytes: bytes - 1,
+        ..limits
+    };
+    assert!(batch.validate(&strict).is_err());
+    assert!(batch.validate_for_recorder(&strict).is_err());
+}
+
+#[test]
 fn only_identical_limits_reuse_a_verified_batch() {
     let defaults = ValidationLimits::default();
     let mut draft = batch();

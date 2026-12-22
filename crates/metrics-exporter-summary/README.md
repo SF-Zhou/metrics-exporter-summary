@@ -16,6 +16,11 @@ allowlist: applications agree their names with storage and queries. Missing `hos
 and `instance` default to Source.hostname and Source.instance; other labels are
 preserved as supplied. Latency examples record nanoseconds directly.
 
+The recorder treats local instrumentation as trusted and always uses foldhash
+for the registry and duplicate checks during collection. Normalize untrusted
+values before using them in metric names or labels. For example, record a route
+template instead of a raw request path.
+
 Run the HTTP server example with:
 
 ```sh
