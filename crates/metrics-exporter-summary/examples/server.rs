@@ -16,82 +16,12 @@ use axum::{
     routing::get,
     Router,
 };
-use metrics_exporter_summary::{metrics, Builder, Config, Control, ValidationLimits};
+use metrics_exporter_summary::{Builder, Config, Control, OperationMetrics, ValidationLimits};
 use metrics_summary_sink_memory::{MemorySink, Retention, SnapshotReader};
-use std::{
-    error::Error,
-    net::SocketAddr,
-    time::{Duration, Instant},
-};
+use std::{error::Error, net::SocketAddr, sync::Arc, time::Duration};
 
-#[derive(Clone)]
-struct RequestMetrics {
-    requests: metrics::Counter,
-    in_flight: metrics::Gauge,
-    duration: metrics::Histogram,
-}
-
-impl RequestMetrics {
-    fn register(pod: &str) -> Self {
-        metrics::describe_counter!(
-            "server.requests.total",
-            metrics::Unit::Count,
-            "Requests admitted to the work handler during this collection window"
-        );
-        metrics::describe_gauge!(
-            "server.requests.in_flight",
-            metrics::Unit::Count,
-            "Currently running work handlers"
-        );
-        metrics::describe_histogram!(
-            "server.request.duration",
-            metrics::Unit::Nanoseconds,
-            "Work handler lifetime, including cancelled handlers"
-        );
-
-        // Register after installing the recorder, then clone/reuse these handles.
-        // Use bounded route names, not request URLs, request IDs or user IDs.
-        // host/instance inherit Source; uid defaults to an empty string.
-        let labels = [("pod", pod.to_owned()), ("tag", "work".to_owned())];
-        let handles = Self {
-            requests: metrics::counter!("server.requests.total", &labels),
-            in_flight: metrics::gauge!("server.requests.in_flight", &labels),
-            duration: metrics::histogram!("server.request.duration", &labels),
-        };
-        handles.in_flight.set(0.0);
-        handles
-    }
-
-    fn begin(&self) -> InFlightRequest {
-        // Counter increments are exported once, in the next collection window.
-        // The gauge retains its state even when this request spans collections.
-        self.requests.increment(1);
-        self.in_flight.increment(1.0);
-        InFlightRequest {
-            metrics: self.clone(),
-            started: Instant::now(),
-        }
-    }
-}
-
-// A guard also finishes instrumentation if the handler future is cancelled.
-struct InFlightRequest {
-    metrics: RequestMetrics,
-    started: Instant,
-}
-
-impl Drop for InFlightRequest {
-    fn drop(&mut self) {
-        self.metrics
-            .duration
-            .record(self.started.elapsed().as_nanos() as f64);
-        self.metrics.in_flight.decrement(1.0);
-    }
-}
-
-#[derive(Clone)]
 struct AppState {
-    metrics: RequestMetrics,
+    metrics: OperationMetrics,
     snapshots: SnapshotReader,
     control: Control,
 }
@@ -125,10 +55,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
         shutdown_timeout: Duration::from_secs(35),
         ..Config::default()
     };
-    // Reject invalid deployment labels at startup instead of getting no-op handles.
-    if pod.len() > config.validation.max_label_value_bytes {
-        return Err("POD_NAME exceeds the metric label byte limit".into());
-    }
     let (sink, snapshots) = MemorySink::with_validation_limits(
         Retention {
             max_snapshots: 60,
@@ -140,14 +66,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .config(config)
         .build(sink)?;
 
-    // Install once at process startup, before registering handles or serving work.
-    // Keep Control until every task/thread that records metrics has stopped.
+    // Validate and bind the complete group before starting the service. Keep
+    // route names bounded and share the group by reference across requests.
+    let metrics =
+        recorder.operation("server.requests", [("pod", pod.as_str()), ("tag", "work")])?;
+    // Optional for libraries that report through the metrics facade.
     recorder.install()?;
-    let state = AppState {
-        metrics: RequestMetrics::register(&pod),
+    let state = Arc::new(AppState {
+        metrics,
         snapshots: snapshots.clone(),
         control: control.clone(),
-    };
+    });
     let app = Router::new()
         .route("/work", get(work))
         .route("/metrics", get(latest_metrics))
@@ -198,15 +127,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-async fn work(State(state): State<AppState>) -> &'static str {
-    let _request = state.metrics.begin();
+async fn work(State(state): State<Arc<AppState>>) -> &'static str {
+    // The borrowed guard also finishes instrumentation on cancellation.
+    let _request = state.metrics.start();
     // Replace this with the application's asynchronous work.
     tokio::time::sleep(Duration::from_millis(50)).await;
     "ok\n"
 }
 
 async fn latest_metrics(
-    State(state): State<AppState>,
+    State(state): State<Arc<AppState>>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
     // Reading a snapshot never flushes or changes collection boundaries.
     let batch = state.snapshots.latest().ok_or_else(|| {
@@ -220,7 +150,7 @@ async fn latest_metrics(
     Ok(([(header::CONTENT_TYPE, "application/json")], json))
 }
 
-async fn diagnostics(State(state): State<AppState>) -> String {
+async fn diagnostics(State(state): State<Arc<AppState>>) -> String {
     // Inspect exporter health out of band; these endpoints do not record metrics.
     format!(
         "{:#?}\nlast_write_error: {:?}\n",

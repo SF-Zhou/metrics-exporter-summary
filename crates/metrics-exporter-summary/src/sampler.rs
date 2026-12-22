@@ -1,7 +1,7 @@
 use crate::{
     control::{Command, ControlError, Runtime},
     diagnostics::{add, duration_ns},
-    registry::{Scalar, Series, CLOSED},
+    registry::{Series, CLOSED},
     writer::{record_drop, Losses, Work},
 };
 use crossbeam_channel::{Receiver, RecvTimeoutError};
@@ -142,18 +142,7 @@ fn collect(runtime: &Runtime, previous_finished: &mut Instant, losses: &mut Loss
     drop(producers);
     let mut rows: Vec<Row> = Vec::with_capacity(series.len());
     for series in &series {
-        let value = match &mut *series.scalar.lock() {
-            // Close the window under the same lock as producer updates. Even if
-            // delivery later fails, these increments never enter another window.
-            Scalar::Counter { pending, .. } => Some(MetricValue::CounterDelta {
-                delta_value: std::mem::take(pending),
-            }),
-            Scalar::Gauge(Some(current_value)) => Some(MetricValue::GaugeSnapshot {
-                current_value: *current_value,
-            }),
-            _ => None,
-        };
-        if let Some(value) = value {
+        if let Some(value) = series.scalar.sample() {
             rows.push(series.row(value));
         }
     }

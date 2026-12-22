@@ -3,7 +3,8 @@ use crate::{
     control::Control,
     diagnostics::{add, Diagnostics},
     histogram::{HistogramHandle, Producer},
-    scalar::ScalarHandle,
+    operation::{OperationCounts, OperationMetrics, RegistrationError},
+    scalar::{Scalar, ScalarHandle},
     Config,
 };
 use metrics::{Counter, Gauge, Histogram, Key, KeyName, Metadata, Recorder, SharedString, Unit};
@@ -191,7 +192,9 @@ impl Shared {
 
 #[derive(Clone, Hash, PartialEq, Eq)]
 pub(crate) struct Identity {
-    kind: MetricKind,
+    // Counter and Gauge share the scalar table. Distinguish instrument types
+    // at binding so both cannot claim the same stored name and labels.
+    distribution: bool,
     name: String,
     labels: BTreeMap<String, String>,
 }
@@ -208,6 +211,7 @@ pub(crate) struct Registry {
     next_metric_id: u64,
     pub epoch: u64,
 }
+#[derive(Default)]
 pub(crate) struct Description {
     unit: Option<String>,
     text: String,
@@ -219,14 +223,27 @@ pub(crate) struct Series {
     name: String,
     labels: BTreeMap<String, String>,
     description: Arc<RwLock<Description>>,
-    pub scalar: Mutex<Scalar>,
+    pub scalar: Scalar,
 }
-pub(crate) enum Scalar {
-    // Retain the logical total for CounterFn::absolute; only pending is exported.
-    Counter { total: u64, pending: u64 },
-    Gauge(Option<i64>),
-    Histogram,
+
+struct Binding {
+    identity: Identity,
+    scalar: Scalar,
 }
+
+impl Binding {
+    fn new(name: String, labels: BTreeMap<String, String>, scalar: Scalar) -> Self {
+        Self {
+            identity: Identity {
+                distribution: scalar.kind() == MetricKind::Histogram,
+                name,
+                labels,
+            },
+            scalar,
+        }
+    }
+}
+
 impl Series {
     pub fn row(&self, value: MetricValue) -> Row {
         Row {
@@ -311,145 +328,241 @@ impl SummaryRecorder {
         }
     }
 
-    fn register(&self, kind: MetricKind, key: &Key) -> Option<Arc<Series>> {
-        if !self.shared.can_record() {
-            return None;
+    /// Binds one group of operation metrics without installing a global recorder.
+    ///
+    /// For prefix `rpc.read` the exported series are `rpc.read.total` (starts per
+    /// window), `rpc.read.in_flight` (current active guard count, initially zero)
+    /// and `rpc.read.duration` (histogram of elapsed nanoseconds on guard drop).
+    /// Prepare a bounded set of groups at startup, one per route or operation.
+    ///
+    /// Repeating an identical binding shares all three series. Admission is
+    /// all-or-nothing. Each group consumes three series and 2 KiB of striped
+    /// counters in addition to metadata and the usual per-thread histogram shards.
+    /// Its identities are reserved for this API, including against facade writes.
+    ///
+    /// ```
+    /// # use metrics_exporter_summary::Builder;
+    /// # use metrics_summary_sink_memory::{MemorySink, Retention};
+    /// # let (sink, _) = MemorySink::new(Retention::default())?;
+    /// # let (recorder, control) = Builder::for_service("example", "a")?.build(sink)?;
+    /// let read = recorder.operation("rpc.read", [("tag", "cached")])?;
+    /// {
+    ///     let _request = read.start();
+    ///     // Perform the work here.
+    /// }
+    /// # assert!(control.shutdown_default()?.is_success());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn operation<'a>(
+        &self,
+        prefix: &str,
+        labels: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<OperationMetrics, RegistrationError> {
+        self.registration(|| {
+            self.check_name(prefix)?;
+            let labels = self.labels(labels)?;
+            let counts = OperationCounts::default();
+            let [total, _, duration] = self.bind([
+                Binding::new(
+                    format!("{prefix}.total"),
+                    labels.clone(),
+                    Scalar::Starts(counts.clone()),
+                ),
+                Binding::new(
+                    format!("{prefix}.in_flight"),
+                    labels.clone(),
+                    Scalar::InFlight(counts),
+                ),
+                Binding::new(format!("{prefix}.duration"), labels, Scalar::Duration),
+            ])?;
+            // A repeated binding must use the already registered counters.
+            let Scalar::Starts(counts) = &total.scalar else {
+                unreachable!("operation requires a starts counter")
+            };
+            Ok(OperationMetrics {
+                counts: counts.clone(),
+                duration: HistogramHandle {
+                    shared: self.shared.clone(),
+                    series: duration,
+                },
+            })
+        })
+    }
+
+    fn register(&self, scalar: Scalar, key: &Key) -> Option<Arc<Series>> {
+        self.registration(|| {
+            self.check_name(key.name())?;
+            let labels = self.labels(key.labels().map(|label| (label.key(), label.value())))?;
+            let [series] = self.bind([Binding::new(key.name().to_owned(), labels, scalar)])?;
+            Ok(series)
+        })
+        .ok()
+    }
+
+    fn registration<T>(
+        &self,
+        register: impl FnOnce() -> Result<T, RegistrationError>,
+    ) -> Result<T, RegistrationError> {
+        if is_suppressed() {
+            return Err(RegistrationError::Suppressed);
         }
-        let limits = &self.shared.config.validation;
-        // Check borrowed input before allocating canonical owned strings.
-        if key.name().is_empty()
-            || key.name().len() > limits.max_name_bytes
-            || key.name().chars().any(char::is_control)
-            || key.labels().count() > limits.max_labels
+        let result = if self.shared.running() {
+            register()
+        } else {
+            Err(RegistrationError::Closed)
+        };
+        if let Err(error) = &result {
+            let diagnostics = &self.shared.diagnostics;
+            if *error == RegistrationError::Closed {
+                add(&diagnostics.closing_rejections, 1);
+            } else {
+                add(&diagnostics.registrations_rejected, 1);
+            }
+        }
+        result
+    }
+
+    fn check_name(&self, name: &str) -> Result<(), RegistrationError> {
+        if name.len() > self.shared.config.validation.max_name_bytes
+            || name.trim().is_empty()
+            || name.chars().any(char::is_control)
         {
-            add(&self.shared.diagnostics.registrations_rejected, 1);
-            return None;
+            return Err(RegistrationError::InvalidMetric);
         }
+        Ok(())
+    }
+
+    fn labels<'a>(
+        &self,
+        input: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<BTreeMap<String, String>, RegistrationError> {
+        let limits = &self.shared.config.validation;
         let mut labels = BTreeMap::new();
-        for label in key.labels() {
-            if label.key().is_empty()
-                || label.key().len() > limits.max_label_key_bytes
-                || label.value().len() > limits.max_label_value_bytes
-                || label.key().chars().any(char::is_control)
-                || labels
-                    .insert(label.key().to_owned(), label.value().to_owned())
-                    .is_some()
+        for (name, value) in input {
+            // Bound even a lazy iterator before allocating owned strings.
+            if labels.len() == limits.max_labels
+                || name.len() > limits.max_label_key_bytes
+                || value.len() > limits.max_label_value_bytes
+                || labels.insert(name.to_owned(), value.to_owned()).is_some()
             {
-                add(&self.shared.diagnostics.registrations_rejected, 1);
-                return None;
+                return Err(RegistrationError::InvalidMetric);
             }
         }
-        let labels = match effective_labels(&self.shared.source, &labels, limits) {
-            Ok(labels) => labels,
-            Err(_) => {
-                add(&self.shared.diagnostics.registrations_rejected, 1);
-                return None;
-            }
-        };
-        let identity = Identity {
-            kind,
-            name: key.name().to_owned(),
-            labels,
-        };
+        effective_labels(&self.shared.source, &labels, limits)
+            .map_err(|_| RegistrationError::InvalidMetric)
+    }
+
+    // The only groups are a single facade instrument or three distinct operation
+    // names. Preflight all capacities and conflicts before publishing any member.
+    fn bind<const N: usize>(
+        &self,
+        requests: [Binding; N],
+    ) -> Result<[Arc<Series>; N], RegistrationError> {
+        use RegistrationError::*;
+        let config = &self.shared.config;
+        let limits = &config.validation;
         let mut registry = self.shared.registry.lock();
         if !self.shared.running() {
-            add(&self.shared.diagnostics.closing_rejections, 1);
-            return None;
+            return Err(Closed);
         }
-        if let Some(series) = registry.series.get(&identity) {
-            return Some(series.clone());
+        let existing = requests
+            .each_ref()
+            .map(|request| registry.series.get(&request.identity));
+        if existing.iter().any(Option::is_some) {
+            for (current, request) in existing.iter().zip(&requests) {
+                let series = current.ok_or(Conflict)?;
+                if std::mem::discriminant(&series.scalar) != std::mem::discriminant(&request.scalar)
+                {
+                    return Err(Conflict);
+                }
+            }
+            return Ok(existing.map(|series| series.expect("checked every binding").clone()));
         }
-        // Both scalar kinds use the counters table without a type discriminator.
-        // A shared name/label identity cannot mean both a delta and a gauge.
-        let other_scalar_kind = match kind {
-            MetricKind::Counter => Some(MetricKind::Gauge),
-            MetricKind::Gauge => Some(MetricKind::Counter),
-            MetricKind::Histogram => None,
-        };
-        if other_scalar_kind.is_some_and(|kind| {
-            registry.series.contains_key(&Identity {
-                kind,
+
+        if registry.series.len().saturating_add(N) > config.max_series.min(limits.max_rows)
+            || registry.next_metric_id.checked_add(N as u64).is_none()
+        {
+            return Err(Capacity);
+        }
+
+        let mut reserved = registry.reserved_batch_bytes;
+        let mut descriptions = registry.descriptions.len();
+        let mut bytes = registry.description_bytes;
+        for Binding { identity, scalar } in &requests {
+            // Reserve every possible row plus its future unit, even for idle histograms.
+            let sample = Row {
+                metric_id: 1,
                 name: identity.name.clone(),
                 labels: identity.labels.clone(),
-            })
-        }) {
-            add(&self.shared.diagnostics.registrations_rejected, 1);
-            return None;
-        }
-        if registry.series.len() >= self.shared.config.max_series.min(limits.max_rows)
-            || registry.next_metric_id == u64::MAX
-        {
-            add(&self.shared.diagnostics.registrations_rejected, 1);
-            return None;
-        }
-        // Reserve every possible row plus its future unit, even for currently idle
-        // histograms. A valid registration can never make all future batches oversized.
-        let sample = Row {
-            metric_id: 1,
-            name: identity.name.clone(),
-            labels: identity.labels.clone(),
-            unit: None,
-            value: MetricValue::CounterDelta { delta_value: 0 },
-        };
-        if sample.validate(limits).is_err() {
-            add(&self.shared.diagnostics.registrations_rejected, 1);
-            return None;
-        }
-        let reservation = sample
-            .estimated_bytes()
-            .saturating_add(limits.max_unit_bytes)
-            .saturating_add(32);
-        if registry.reserved_batch_bytes.saturating_add(reservation) > limits.max_batch_bytes {
-            add(&self.shared.diagnostics.registrations_rejected, 1);
-            return None;
-        }
-        let desc_key = (kind, identity.name.clone());
-        let description = if let Some(description) = registry.descriptions.get(&desc_key) {
-            description.clone()
-        } else {
-            let bytes = metadata_bytes(&identity.name, "", None);
-            if registry.descriptions.len() >= self.shared.config.max_descriptions
-                || registry.description_bytes.saturating_add(bytes)
-                    > self.shared.config.max_description_bytes
-            {
-                add(&self.shared.diagnostics.registrations_rejected, 1);
-                return None;
-            }
-            let description = Arc::new(RwLock::new(Description {
                 unit: None,
-                text: String::new(),
-            }));
-            registry.descriptions.insert(desc_key, description.clone());
-            registry.description_bytes += bytes;
-            description
-        };
-        registry.next_metric_id += 1;
-        let histogram_index = registry.next_histogram_index;
-        if kind == MetricKind::Histogram {
-            registry.next_histogram_index += 1;
+                value: MetricValue::CounterDelta { delta_value: 0 },
+            };
+            sample.validate(limits).map_err(|_| InvalidMetric)?;
+            reserved = reserved
+                .saturating_add(sample.estimated_bytes())
+                .saturating_add(limits.max_unit_bytes)
+                .saturating_add(32);
+
+            let unit = scalar.required_unit();
+            if unit.is_some_and(|unit| unit.len() > limits.max_unit_bytes) {
+                return Err(InvalidMetric);
+            }
+            let desc_key = (scalar.kind(), identity.name.clone());
+            if let Some(existing) = registry.descriptions.get(&desc_key) {
+                if let Some(unit) = unit {
+                    match existing.read().unit.as_deref() {
+                        Some(previous) if previous != unit => {
+                            add(&self.shared.diagnostics.unit_conflicts, 1);
+                            return Err(Conflict);
+                        }
+                        None => bytes = bytes.saturating_add(unit.len()),
+                        _ => {}
+                    }
+                }
+            } else {
+                descriptions += 1;
+                bytes = bytes.saturating_add(metadata_bytes(&identity.name, "", unit));
+            }
         }
-        let series = Arc::new(Series {
-            histogram_index,
-            id: registry.next_metric_id,
-            name: identity.name.clone(),
-            labels: identity.labels.clone(),
-            description,
-            scalar: Mutex::new(match kind {
-                MetricKind::Counter => Scalar::Counter {
-                    total: 0,
-                    pending: 0,
-                },
-                MetricKind::Gauge => Scalar::Gauge(None),
-                MetricKind::Histogram => Scalar::Histogram,
-            }),
+        if reserved > limits.max_batch_bytes
+            || descriptions > config.max_descriptions
+            || bytes > config.max_description_bytes
+        {
+            return Err(Capacity);
+        }
+
+        let series = requests.map(|Binding { identity, scalar }| {
+            let key = (scalar.kind(), identity.name.clone());
+            let description = registry.descriptions.entry(key).or_default().clone();
+            if let Some(unit) = scalar.required_unit() {
+                description
+                    .write()
+                    .unit
+                    .get_or_insert_with(|| unit.to_owned());
+            }
+            registry.next_metric_id += 1;
+            let histogram_index = registry.next_histogram_index;
+            if identity.distribution {
+                registry.next_histogram_index += 1;
+            }
+            let series = Arc::new(Series {
+                histogram_index,
+                id: registry.next_metric_id,
+                name: identity.name.clone(),
+                labels: identity.labels.clone(),
+                description,
+                scalar,
+            });
+            registry.series.insert(identity, series.clone());
+            series
         });
-        registry.reserved_batch_bytes += reservation;
-        registry.series.insert(identity, series.clone());
+        registry.reserved_batch_bytes = reserved;
+        registry.description_bytes = bytes;
         self.shared
             .diagnostics
             .registered_series
             .store(registry.series.len() as u64, Ordering::Relaxed);
-        Some(series)
+        Ok(series)
     }
 }
 
@@ -471,7 +584,7 @@ impl Recorder for SummaryRecorder {
         self.describe(MetricKind::Histogram, key, unit, description);
     }
     fn register_counter(&self, key: &Key, _: &Metadata<'_>) -> Counter {
-        self.register(MetricKind::Counter, key)
+        self.register(Scalar::Counter(Mutex::default()), key)
             .map(|series| {
                 Counter::from_arc(Arc::new(ScalarHandle {
                     shared: self.shared.clone(),
@@ -481,7 +594,7 @@ impl Recorder for SummaryRecorder {
             .unwrap_or_else(Counter::noop)
     }
     fn register_gauge(&self, key: &Key, _: &Metadata<'_>) -> Gauge {
-        self.register(MetricKind::Gauge, key)
+        self.register(Scalar::Gauge(Mutex::default()), key)
             .map(|series| {
                 Gauge::from_arc(Arc::new(ScalarHandle {
                     shared: self.shared.clone(),
@@ -491,7 +604,7 @@ impl Recorder for SummaryRecorder {
             .unwrap_or_else(Gauge::noop)
     }
     fn register_histogram(&self, key: &Key, _: &Metadata<'_>) -> Histogram {
-        self.register(MetricKind::Histogram, key)
+        self.register(Scalar::Histogram, key)
             .map(|series| {
                 Histogram::from_arc(Arc::new(HistogramHandle {
                     shared: self.shared.clone(),

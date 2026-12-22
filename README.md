@@ -131,11 +131,35 @@ conversion based on `describe`.
 Use [the benchmark guide](docs/BENCHMARKS.md) to reproduce capacity, recording
 latency, memory and quantile checks for your workload and deployment environment.
 
+## Instrumenting an operation
+
+For a fixed set of routes or RPC methods, bind one `OperationMetrics` group per
+label set at startup. The group works with a local recorder and can also be
+shared through application state after global installation.
+
+```rust
+let read = recorder.operation("rpc.read", [("tag", "cached")])?;
+// In each handler, borrow the group for the lifetime of the work.
+let _request = read.start();
+```
+
+The guard increments `rpc.read.total` at entry and keeps `rpc.read.in_flight`
+current until drop. Drop records `rpc.read.duration` in nanoseconds, including
+cancellation and completion on another thread. These three measurements can
+span different collection windows. The guard borrows the group and performs
+no registration or handle cloning.
+
+Repeated bindings with the same effective labels reuse the same group. A new
+group reserves three series and 2 KiB of striped counters, plus metadata and
+the usual per-thread histogram shards. Invalid labels, conflicting facade series
+or exhausted registration budgets reject the whole group. Histogram capacity
+is checked separately when each thread first records a duration.
+
 ## HTTP server example
 
 [examples/server.rs](crates/metrics-exporter-summary/examples/server.rs) runs an
-Axum service with an installed global recorder, cached Counter/Gauge/Histogram
-handles, bounded configuration, and automatic collection every two seconds.
+Axum service with an installed global recorder, a prebound operation group,
+bounded configuration, and automatic collection every two seconds.
 It uses MemorySink so it runs without a collector or database:
 
 ```sh

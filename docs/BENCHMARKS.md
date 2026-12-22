@@ -28,6 +28,22 @@ periodic collection. Output is text: throughput, record-call p50/p99/max, the
 final shutdown report and diagnostics. Check the report for loss as well as the
 reported speed; timing and latency-buffer bookkeeping contribute overhead.
 
+## Request instrumentation
+
+```sh
+cargo bench -p metrics-exporter-summary --bench operation --locked
+```
+
+`operation` compares cloning three cached facade handles per request, borrowing
+the same handles, and borrowing a native operation guard. It runs one and eight
+producer threads with 100,000 requests per thread by default. Set
+`SUMMARY_BENCH_SAMPLES` to change the per-thread count. Each request counts a
+start, increments and decrements the in-flight gauge, times an empty body and
+records the duration. The timed region excludes thread startup, one warmup
+request per producer, and shutdown. The benchmark verifies start and duration
+counts and zero final gauges. These rates measure instrumentation throughput
+without HTTP or application work.
+
 ## Recorder and memory sink capacity
 
 ```sh
