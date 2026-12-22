@@ -1539,3 +1539,100 @@ fn scalar_fast_to_slow_transitions_preserve_totals_and_bounds() {
     assert_eq!(find_gauge("g.min"), Some(i64::MIN + 1));
     assert_eq!(find_gauge("g.max_race"), Some(i64::MAX));
 }
+
+#[test]
+fn cached_facade_lookups_preserve_aliases_rejections_and_shutdown_fencing() {
+    let source = metrics_summary_core::Source {
+        application: "l1".into(),
+        instance: "inst-a".into(),
+        hostname: "host-a".into(),
+        attributes: Default::default(),
+    };
+    let (sink, reader) = MemorySink::new(Retention::default()).unwrap();
+    let (recorder, control) = Builder::new(source)
+        .config(Config {
+            collect_interval: None,
+            max_series: 5,
+            ..Default::default()
+        })
+        .build(sink)
+        .unwrap();
+    let _op = recorder.operation("rpc", []).unwrap();
+
+    metrics::with_local_recorder(&recorder, || {
+        for _ in 0..2 {
+            metrics::counter!("req").increment(1);
+            metrics::counter!("req", "host" => "host-a").increment(2);
+            metrics::counter!("req", "instance" => "inst-a", "host" => "host-a").increment(3);
+        }
+        for shift in 0..12 {
+            let mut labels: Vec<_> = (0..10)
+                .map(|i| {
+                    let k = (i + shift) % 10;
+                    metrics::Label::new(format!("k{k}"), format!("v{k}"))
+                })
+                .collect();
+            if shift % 3 == 0 {
+                labels.push(metrics::Label::new("host", "host-a"));
+            }
+            if shift % 2 == 0 {
+                labels.push(metrics::Label::new("instance", "inst-a"));
+            }
+            metrics::histogram!("lat", labels).record(10.0);
+        }
+        for _ in 0..3 {
+            metrics::counter!("rpc.total").increment(1);
+            metrics::histogram!("rpc.duration").record(1.0);
+            metrics::gauge!("req").set(1.0);
+            metrics::counter!("dup", "k" => "1", "k" => "2").increment(1);
+            metrics::counter!("over_budget").increment(1);
+        }
+    });
+
+    assert_eq!(control.diagnostics().registered_series, 5);
+    assert_eq!(control.diagnostics().registrations_rejected, 15);
+    assert!(control.shutdown(WAIT).unwrap().is_success());
+    assert_eq!(counter_totals(&reader, Some("req")), 12);
+    assert_eq!(histogram_totals(&reader), (12, 120.0));
+
+    const THREADS: usize = 8;
+    const PER_THREAD: usize = 5_000;
+    let (recorder, control, reader) = setup(Config::default());
+    let start = Barrier::new(THREADS + 1);
+    thread::scope(|scope| {
+        for _ in 0..THREADS {
+            scope.spawn(|| {
+                metrics::with_local_recorder(&recorder, || {
+                    start.wait();
+                    for _ in 0..PER_THREAD {
+                        metrics::counter!("hot.c", "op" => "put").increment(1);
+                        metrics::gauge!("hot.g", "op" => "put").set(7.0);
+                        metrics::histogram!("hot.h", "op" => "put").record(2.0);
+                    }
+                });
+            });
+        }
+        start.wait();
+        for _ in 0..4 {
+            assert!(control.flush(WAIT).unwrap().is_success());
+        }
+    });
+    assert!(control.shutdown(WAIT).unwrap().is_success());
+    assert_eq!(
+        counter_totals(&reader, Some("hot.c")),
+        (THREADS * PER_THREAD) as u64
+    );
+    assert_eq!(
+        histogram_totals(&reader),
+        (
+            (THREADS * PER_THREAD) as u64,
+            (THREADS * PER_THREAD * 2) as f64
+        )
+    );
+    metrics::with_local_recorder(&recorder, || {
+        metrics::counter!("hot.c", "op" => "put").increment(1);
+        metrics::gauge!("hot.g", "op" => "put").set(0.0);
+        metrics::histogram!("hot.h", "op" => "put").record(1.0);
+    });
+    assert_eq!(control.diagnostics().closing_rejections, 3);
+}
