@@ -112,6 +112,104 @@ fn unblock(record: &Record) {
     *record.block.lock().unwrap() = false;
     record.changed.notify_all();
 }
+
+#[cfg(feature = "self-metrics")]
+#[tokio::test]
+async fn self_metrics_separate_queue_snapshots_groups_and_write_attempts() {
+    use metrics_exporter_summary::{Builder, Config};
+    use metrics_summary_sink_memory::MemorySink;
+    use MetricValue::{CounterDelta, GaugeSnapshot, HistogramSummary};
+
+    fn value<'a>(window: &'a Batch, name: &str) -> &'a MetricValue {
+        let row = window
+            .rows
+            .iter()
+            .find(|row| row.name.as_ref() == name)
+            .unwrap_or_else(|| panic!("missing {name}"));
+        &row.value
+    }
+    let monitoring = || {
+        let (sink, reader) = MemorySink::new(Default::default()).unwrap();
+        let (recorder, control) = Builder::for_service("test", "collector")
+            .unwrap()
+            .config(Config {
+                collect_interval: None,
+                ..Default::default()
+            })
+            .build(sink)
+            .unwrap();
+        (recorder, control, reader)
+    };
+    let record = Arc::new(Record::default());
+    *record.block.lock().unwrap() = true;
+    record.failures.store(2, Ordering::SeqCst);
+    let mut cfg = config();
+    cfg.max_pending_batches = 2;
+    cfg.group_max_batches = 1;
+    let collector = setup(cfg, record.clone());
+    let (recorder, control, reader) = monitoring();
+    collector.bind_self_metrics(&recorder).unwrap();
+    let (other, unused, _) = monitoring();
+    assert!(collector.bind_self_metrics(&other).is_err());
+    assert_eq!(unused.diagnostics().registered_series, 0);
+    unused.shutdown_default().unwrap();
+
+    let ack = collector
+        .submit(batch(1), AckPolicy::Enqueued, deadline())
+        .await;
+    assert_eq!(ack.status, Status::Ok as i32);
+    until(|| record.attempts.load(Ordering::SeqCst) == 1).await;
+    collector.sample_self_metrics();
+    let first = reader
+        .get(control.flush(Duration::from_secs(3)).unwrap().target)
+        .unwrap();
+    unblock(&record);
+    assert!(first.rows.iter().all(|row| row.labels.len() == 2
+        && row.labels["host"] == first.source.hostname
+        && row.labels["instance"] == "collector"));
+    assert_eq!(
+        value(&first, "collector.accepted_batches"),
+        &CounterDelta { delta_value: 1 }
+    );
+    assert_eq!(
+        value(&first, "collector.pending_batches_usage_bps"),
+        &GaugeSnapshot {
+            current_value: 5000
+        }
+    );
+    assert!(matches!(
+        value(&first, "collector.group_batches"),
+        HistogramSummary { count: 1, .. }
+    ));
+
+    until(|| collector.diagnostics().clickhouse_confirmed_batches == 1).await;
+    assert!(collector.shutdown(deadline()).await.drained);
+    collector.sample_self_metrics();
+    let last = reader
+        .get(control.shutdown_default().unwrap().target)
+        .unwrap();
+    assert_eq!(
+        value(&last, "collector.accepted_batches"),
+        &CounterDelta { delta_value: 0 }
+    );
+    assert_eq!(
+        value(&last, "collector.retries"),
+        &CounterDelta { delta_value: 2 }
+    );
+    assert_eq!(
+        value(&last, "collector.pending_batches_usage_bps"),
+        &GaugeSnapshot { current_value: 0 }
+    );
+    assert!(matches!(
+        value(&last, "collector.write_duration_ns"),
+        HistogramSummary { count: 3, .. }
+    ));
+    assert!(!last
+        .rows
+        .iter()
+        .any(|row| row.name.as_ref() == "collector.group_batches"));
+}
+
 #[tokio::test]
 async fn enqueued_precedes_database_confirmed_waits_and_cancelled_waiter_keeps_batch() {
     let record = Arc::new(Record::default());
@@ -357,6 +455,30 @@ async fn retries_keep_identity_and_permanent_failure_is_diagnosed_and_readmitted
     assert_eq!(collector.diagnostics().accepted_batches, 2);
     collector.shutdown(deadline()).await;
 }
+
+#[tokio::test]
+async fn retry_deadline_during_backoff_does_not_count_another_attempt() {
+    let record = Arc::new(Record::default());
+    record.failures.store(1, Ordering::SeqCst);
+    let mut cfg = config();
+    cfg.retry_deadline_ms = 50;
+    cfg.retry_backoff_ms = 100;
+    let collector = setup(cfg, record.clone());
+    let ack = collector
+        .submit(batch(1), AckPolicy::ClickHouseConfirmed, deadline())
+        .await;
+    assert_eq!(ack.status, Status::Unknown as i32);
+    assert_eq!(record.attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(collector.diagnostics().retries, 0);
+    assert_eq!(
+        collector
+            .shutdown(deadline())
+            .await
+            .dropped_after_acceptance,
+        1
+    );
+}
+
 #[tokio::test]
 async fn retry_exhaustion_and_shutdown_timeout_report_accepted_data() {
     let record = Arc::new(Record::default());
@@ -417,7 +539,9 @@ async fn multi_source_group_preserves_rows_and_low_traffic_age_flushes() {
 async fn http_wildcard_bind_auth_limits_roundtrip_and_hostname() {
     use metrics_summary_sink_remote::{Endpoint, RemoteConfig, RemoteSink};
     let record = Arc::new(Record::default());
-    let collector = setup(config(), record.clone());
+    let mut cfg = config();
+    cfg.max_encoded_bytes = 4096;
+    let collector = setup(cfg, record.clone());
     let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
     // Connect locally while exercising a listener bound to every IPv4 interface.
     let address =
@@ -507,6 +631,17 @@ async fn http_wildcard_bind_auth_limits_roundtrip_and_hostname() {
         400
     );
     assert_eq!(collector.diagnostics().accepted_batches, 0);
+    assert_eq!(collector.diagnostics().rejected_requests, 6);
+    let oversized = client
+        .post(&url)
+        .bearer_auth("secret")
+        .header("content-type", metrics_summary_protocol::CONTENT_TYPE)
+        .body(vec![0; 4097])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(oversized.status(), 413);
+    assert_eq!(collector.diagnostics().rejected_requests, 7);
     let mut b = batch(1).into_data();
     // An instantaneous collection window is valid and must survive MessagePack.
     b.duration_ns = 0;
@@ -565,6 +700,13 @@ async fn tcp_wildcard_bind_half_frame_reconnect_auth_and_large_values_roundtrip(
         .unwrap();
     assert_eq!(&magic, b"NOPE");
     drop(unauthorized);
+    assert_eq!(collector.diagnostics().rejected_requests, 0);
+    let mut oversized = tokio::net::TcpStream::connect(address).await.unwrap();
+    oversized.write_all(b"MXS1\0\x06secret").await.unwrap();
+    oversized.read_exact(&mut magic).await.unwrap();
+    oversized.write_u32(u32::MAX).await.unwrap();
+    until(|| collector.diagnostics().rejected_requests == 1).await;
+    drop(oversized);
     let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
     socket.write_all(b"MXS1\0\x06secret").await.unwrap();
     socket.read_exact(&mut magic).await.unwrap();
@@ -572,6 +714,7 @@ async fn tcp_wildcard_bind_half_frame_reconnect_auth_and_large_values_roundtrip(
     socket.write_u32(100).await.unwrap();
     socket.write_all(&[1, 2, 3]).await.unwrap();
     drop(socket);
+    until(|| collector.diagnostics().rejected_requests == 2).await;
     let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
     socket.write_all(b"MXS1\0\x06secret").await.unwrap();
     socket.read_exact(&mut magic).await.unwrap();
@@ -595,6 +738,7 @@ async fn tcp_wildcard_bind_half_frame_reconnect_auth_and_large_values_roundtrip(
         assert_eq!(ack.status, Status::Invalid as i32);
     }
     assert_eq!(collector.diagnostics().accepted_batches, 0);
+    assert_eq!(collector.diagnostics().rejected_requests, 4);
     drop(socket);
     let mut b = batch(1).into_data();
     // Exercise exact unsigned duration transport beyond the signed/Float64 ranges.

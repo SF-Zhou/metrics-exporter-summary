@@ -37,6 +37,12 @@ on the writer. The model and encoded group limits apply in both cases.
 Custom `GroupWriter` implementations receive a slice of `PreparedBatch` values
 and can read each original model with `PreparedBatch::batch`.
 
+The default `self-metrics` feature lets the service export its own request,
+backlog and write metrics directly to ClickHouse through a separate recorder.
+Set `enabled = true` in `[self_metrics]` to opt in.
+See the [deployment guide](https://github.com/SF-Zhou/metrics-exporter-summary/blob/main/deploy/collector/README.md#collector-self-monitoring)
+for metric names, units and queries.
+
 See the crate API documentation for configuration and examples. The repository
 README, DESIGN.md and deploy directory describe delivery guarantees, resource
 limits, ClickHouse schema, optional TLS termination and operations.

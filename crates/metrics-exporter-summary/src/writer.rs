@@ -13,12 +13,16 @@ use std::{
 
 #[derive(Default, Clone, Copy)]
 pub(crate) struct Losses {
+    // Sequences start at one. The sampler and writer process them in order,
+    // so each can identify loss in the barrier's target without a history.
+    pub last_loss_sequence: u64,
     pub batches: u64,
     pub rows: u64,
     pub samples: u64,
 }
 impl Losses {
     pub fn drop_batch(&mut self, batch: &Batch) {
+        self.last_loss_sequence = batch.id.sequence;
         self.batches = self.batches.saturating_add(1);
         self.rows = self.rows.saturating_add(batch.rows.len() as u64);
         self.samples = self.samples.saturating_add(batch.histogram_samples());
@@ -211,6 +215,9 @@ pub(crate) fn run(runtime: Arc<Runtime>, mut sink: Box<dyn Sink>) {
                 }
                 let report = FlushReport {
                     target,
+                    target_succeeded: collection.last_loss_sequence != target.sequence
+                        && losses.last_loss_sequence != target.sequence
+                        && flush_error.is_none(),
                     completion_boundary: runtime.boundary.clone(),
                     collected_batches: target.sequence,
                     written_batches: written,

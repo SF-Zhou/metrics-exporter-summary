@@ -9,6 +9,15 @@ http_listen = "0.0.0.0:9091"
 write_concurrency = 2
 shutdown_timeout_ms = 30000
 
+# Send collector.* metrics directly to the same ClickHouse database.
+# Default builds include self-metrics. TCP-only builds can use --features tcp,self-metrics.
+# Give collectors on the same host distinct instance names.
+[self_metrics]
+enabled = false
+# At least one second. ClickHouse stores whole-second timestamps.
+interval_ms = 10000
+instance = "collector"
+
 [collector]
 max_connections = 256
 max_requests = 128

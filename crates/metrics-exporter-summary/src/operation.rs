@@ -9,7 +9,7 @@ use std::{
     time::Instant,
 };
 
-/// A failed registration of a complete operation group.
+/// A failed registration of an operation or a group of instruments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum RegistrationError {
     /// The name, unit or labels violate the configured validation limits.

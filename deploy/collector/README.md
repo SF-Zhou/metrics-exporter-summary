@@ -41,3 +41,90 @@ For direct container access, bind the collector to `0.0.0.0:9091` and publish th
 The proxy templates were checked with HAProxy 2.8.28. Reproduce the isolated check with `python3 deploy/collector/test-tls.py /absolute/path/to/haproxy`. It creates temporary certificates and loopback listeners, checks both configurations with `haproxy -c`, and verifies HTTPS certificate trust, unchanged Bearer and `application/msgpack` forwarding, oversize request rejection, opaque TCP bytes through mutual TLS, and rejection without a client certificate. Its echo backends do not decode MessagePack or implement collector admission; the Rust integration tests cover actual requests and ACKs. It does not install certificates or change host services.
 
 For a private ClickHouse HTTPS certificate authority, set `[clickhouse] ca_file` to a PEM bundle and use an `https://` endpoint. The collector validates the bounded bundle before startup, and the writer keeps certificate and hostname verification enabled.
+
+## Collector self-monitoring
+
+Default builds include the `self-metrics` Cargo feature. For a TCP-only binary with
+self-monitoring, build with `--no-default-features --features tcp,self-metrics`.
+To opt in, set `enabled = true` under `[self_metrics]` in [collector.toml](collector.toml)
+and restart the service. Omitting the section disables export.
+The default `interval_ms` is 10000 (range 1000–86400000). Each window writes
+even when the collector is idle. The minimum interval matches the one-second
+precision of the existing ClickHouse tables.
+The only labels are `host` and `instance`. Set a distinct `instance` for each collector on the
+same host (default `"collector"`). Reserve the `collector.` prefix for these metrics.
+
+A dedicated recorder and ClickHouse sink use the existing `[clickhouse]` connection
+settings and tables. The recorder batches a full interval and writes synchronously
+on its own worker, even when business writes use `async_insert`.
+Samples bypass ingestion, deduplication, grouping and ACKs. Export is best
+effort. Shutdown waits up to one second for the final export within the existing
+`shutdown_timeout_ms` budget. A database outage can leave gaps in these metrics.
+If HTTP is enabled, the authenticated `/diagnostics` endpoint remains available
+independently.
+
+All names below use the `collector.` prefix. Counters store per-window increments
+and gauges store snapshots in `counters`. Histograms go to `distributions`.
+
+| Kind | Names | Measurement |
+| --- | --- | --- |
+| Counter | `requests` | Admission decisions, equal to `accepted_batches + duplicate_requests + rejected_requests`. Includes direct library submissions. |
+| Counter | `rejected_requests` | Admission and decode failures, HTTP ingestion rejections including authentication and body errors, and TCP failures after reading a frame length. Excludes handshakes, probes and failures after admission. |
+| Counter | `received_bytes` | Complete HTTP ingestion bodies and TCP payloads passed to the decoder, including decode failures. Excludes headers, framing and incomplete reads. |
+| Counter | `retries` | Additional writer calls after the initial attempt. A backoff that expires without a new attempt adds zero. |
+| Counter | `accepted_batches`, `clickhouse_confirmed_batches`, `dropped_after_acceptance`, `duplicate_requests`, `inserted_groups`, `inserted_rows` | Changes in the corresponding cumulative diagnostics. |
+| Gauge | `pending_batches`, `pending_bytes`, `retrying_batches`, `retrying_bytes`, `oldest_pending_age_ms`, `dedup_entries`, `closing` | Current backlog, retry and deduplication state. `closing` is 1 during shutdown and 0 otherwise. |
+| Gauge | `pending_batches_usage_bps`, `pending_bytes_usage_bps` | Share of each pending limit used, in basis points. Divide by 100 for percent. |
+| Gauge | `last_confirmed_unix_ms`, `last_write_error_unix_ms` | Time of the latest confirmed group or write error. Zero until the first event. |
+| Histogram | `request_duration_ns` | From payload receipt through decoding and ACK generation, including confirmation waits. Excludes network reads and ACK transmission. |
+| Histogram | `write_duration_ns` | Time per nonempty group write attempt, including each retry. Zero-row groups complete locally and contribute no write latency. |
+| Histogram | `group_batches`, `group_rows`, `group_wait_ns` | Batch count, row count and wait from the oldest batch's admission to dequeue, including queue backlog. Recorded once per group. |
+
+### ClickHouse queries for Grafana
+
+These examples cover the last 15 complete minutes in the default database. Estimate
+requests per second and rejection rate from the increments in each minute. Use a wider bucket
+if your export interval exceeds one minute.
+
+```sql
+WITH toStartOfMinute(now()) AS cutoff
+SELECT toStartOfMinute(TIMESTAMP) AS time, host, instance,
+       sumIf(val, metricName = 'collector.requests') / 60 AS qps,
+       sumIf(val, metricName = 'collector.rejected_requests')
+          / nullIf(sumIf(val, metricName = 'collector.requests'), 0) AS rejection_rate
+FROM metrics_summary.counters
+WHERE metricName IN ('collector.requests', 'collector.rejected_requests')
+  AND TIMESTAMP >= cutoff - INTERVAL 15 MINUTE AND TIMESTAMP < cutoff
+GROUP BY time, host, instance
+ORDER BY time
+```
+
+A final flush can share a timestamp with a periodic sample. For `closing`,
+give a shutdown observation priority within the latest second. This identifies
+a shutdown even if another process starts in that second with the same identity.
+For other gauges the table cannot recover the order of tied samples. Choose a
+per-second aggregate such as `max(val)` for peak queue pressure.
+
+```sql
+SELECT host, instance, max(TIMESTAMP) AS last_seen,
+       argMax(val, tuple(TIMESTAMP, val)) AS closing
+FROM metrics_summary.counters
+WHERE metricName = 'collector.closing'
+  AND TIMESTAMP >= now() - INTERVAL 15 MINUTE
+GROUP BY host, instance
+```
+
+For request latency, weight each mean by sample count. The second value is the
+highest window p99 in that minute. Averaging p99 values cannot recover a global p99.
+
+```sql
+WITH toStartOfMinute(now()) AS cutoff
+SELECT toStartOfMinute(TIMESTAMP) AS time, host, instance,
+       sum(mean * count) / sum(count) / 1e6 AS mean_ms,
+       max(p99) / 1e6 AS worst_window_p99_ms
+FROM metrics_summary.distributions
+WHERE metricName = 'collector.request_duration_ns'
+  AND TIMESTAMP >= cutoff - INTERVAL 15 MINUTE AND TIMESTAMP < cutoff
+GROUP BY time, host, instance
+ORDER BY time
+```

@@ -101,6 +101,35 @@ fn both_listeners_require_both_features() {
     );
 }
 
+#[cfg(all(feature = "self-metrics", feature = "http"))]
+#[test]
+fn self_metrics_interval_is_validated_without_connecting() {
+    let config = "http_listen = \"127.0.0.1:9091\"\n[self_metrics]\nenabled = true";
+    check_config(config, None);
+    check_config(
+        &format!("{config}\ninstance = \"\""),
+        Some("source.instance"),
+    );
+    for valid in [1_000, 86_400_000] {
+        check_config(&format!("{config}\ninterval_ms = {valid}"), None);
+    }
+    for invalid in [0, 1, 999, 86_400_001] {
+        check_config(
+            &format!("{config}\ninterval_ms = {invalid}"),
+            Some("interval_ms"),
+        );
+    }
+}
+
+#[cfg(not(feature = "self-metrics"))]
+#[test]
+fn enabling_self_metrics_requires_the_feature() {
+    check_config(
+        "tcp_listen = \"127.0.0.1:9092\"\n[self_metrics]\nenabled = true",
+        Some("rebuild with feature self-metrics"),
+    );
+}
+
 #[test]
 fn missing_listeners_are_rejected() {
     check_config("", Some("at least one listener must be configured"));

@@ -217,6 +217,11 @@ either layout. The collector has no built-in server TLS; HTTPS clients verify
 certificates and hostnames. `--check-config` validates syntax and limits without
 opening a listener or writing database rows.
 
+To monitor the collector itself, set `enabled = true` in the optional
+`[self_metrics]` section. The collector writes `collector.*` metrics directly
+to ClickHouse, including for TCP-only deployments. See the
+[metric definitions and Grafana queries](deploy/collector/README.md#collector-self-monitoring).
+
 ## Delivery and query semantics
 
 - The recorder uses bounded memory, without a WAL. Process/collector crashes and
@@ -225,7 +230,9 @@ opening a listener or writing database rows.
 - `Enqueued` ACK means the collector owns the admitted batch in memory.
   `ClickHouseConfirmed` waits for all required table inserts. A flush report names
   its boundary and retains known local losses; `Ok(report)` alone does not mean
-  lossless success. Check `report.is_success()`.
+  lossless success. Check `report.is_success()` for cumulative delivery.
+  For recovery monitoring, `report.target_succeeded` covers only the target
+  collection and its sink flush.
 - Timeouts do not prove a write was cancelled. Retries preserve original IDs and
   contents. The existing MergeTree tables contain no source-row identity, so retries
   after an unknown outcome or partial write can create duplicate rows. Collector

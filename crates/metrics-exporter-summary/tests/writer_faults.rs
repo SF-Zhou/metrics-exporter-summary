@@ -75,6 +75,7 @@ fn bounded_retries_keep_original_arc_id_window_hostname_and_content() {
     });
     let report = control.flush(WAIT).unwrap();
     assert!(report.is_success(), "{report:?}");
+    assert!(report.target_succeeded);
     assert_eq!(
         report.unknown_batches, 0,
         "successful retry resolves the uncertain failure"
@@ -107,6 +108,42 @@ fn bounded_retries_keep_original_arc_id_window_hostname_and_content() {
 }
 
 #[test]
+fn target_success_requires_a_successful_sink_flush() {
+    struct FailFirstFlush(bool);
+    impl Sink for FailFirstFlush {
+        fn completion_boundary(&self) -> CompletionBoundary {
+            CompletionBoundary::LocalPublished
+        }
+
+        fn write(&mut self, _: Arc<Batch>, _: Instant) -> Result<(), WriteError> {
+            Ok(())
+        }
+
+        fn flush(&mut self, _: Instant) -> Result<(), WriteError> {
+            if std::mem::take(&mut self.0) {
+                return Err(WriteError::new(
+                    ErrorKind::Timeout,
+                    CommitOutcome::Unknown,
+                    "injected flush timeout",
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    let (_, control) = Builder::for_service("faults", "flush")
+        .unwrap()
+        .config(config())
+        .build(FailFirstFlush(true))
+        .unwrap();
+    let first = control.flush(WAIT).unwrap();
+    assert_eq!(first.written_batches, 1);
+    assert!(first.sink_flush_error.is_some());
+    assert!(!first.target_succeeded);
+    assert!(control.shutdown(WAIT).unwrap().target_succeeded);
+}
+
+#[test]
 fn unknown_outcome_survives_a_later_definite_failure() {
     let (memory, _) = MemorySink::new(Retention::default()).unwrap();
     let attempts = Arc::new(Mutex::new(Vec::new()));
@@ -136,6 +173,7 @@ fn unknown_outcome_survives_a_later_definite_failure() {
     metrics::with_local_recorder(&recorder, || metrics::histogram!("duration").record(1.0));
     let report = control.flush(WAIT).unwrap();
     assert!(!report.is_success());
+    assert!(!report.target_succeeded);
     assert_eq!(report.failed_batches, 1);
     assert_eq!(report.unknown_batches, 1);
     assert_eq!(report.dropped_histogram_samples, 1);
@@ -144,8 +182,10 @@ fn unknown_outcome_survives_a_later_definite_failure() {
         control.last_write_error().unwrap().error.outcome,
         CommitOutcome::Unknown
     );
+    let recovered = control.shutdown(WAIT).unwrap();
+    assert!(recovered.target_succeeded);
     assert!(
-        !control.shutdown(WAIT).unwrap().is_success(),
+        !recovered.is_success(),
         "later barriers retain known historical loss"
     );
 }
@@ -364,13 +404,16 @@ fn full_queue_counts_inflight_and_accounts_for_every_accepted_sample() {
     assert_eq!(control.diagnostics().dropped_histogram_samples, 7);
     gate.release();
     assert!(first.join().unwrap().unwrap().is_success());
-    assert!(!second.join().unwrap().unwrap().is_success());
+    let dropped = second.join().unwrap().unwrap();
+    assert!(!dropped.is_success());
+    assert!(!dropped.target_succeeded);
     // Only five NEW increments follow the dropped window; do not re-export its seven.
     counter.absolute(15);
     let before_final = Instant::now();
     let report = control.shutdown(WAIT).unwrap();
     let after_final = Instant::now();
     assert!(!report.is_success());
+    assert!(report.target_succeeded);
     assert_eq!(report.dropped_histogram_samples, 7);
     let final_batch = reader.get(report.target).unwrap();
     assert_eq!(final_batch.id.sequence, 3);
