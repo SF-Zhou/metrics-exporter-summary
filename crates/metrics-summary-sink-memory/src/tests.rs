@@ -1,5 +1,5 @@
 use super::*;
-use metrics_summary_core::{MetricValue, Row, MODEL_VERSION};
+use metrics_summary_core::{MetricValue, Row, Source, MODEL_VERSION};
 use std::{collections::BTreeMap, thread, time::Duration};
 use uuid::Uuid;
 
@@ -293,17 +293,18 @@ fn expiration_after_retention_planning_preserves_all_history_and_diagnostics() {
     let mut state = reader.shared.state.lock();
     let publication = state
         .prepare_publication(
-            &incoming,
             incoming.estimated_bytes(),
             reader.shared.retention,
             deadline(),
         )
         .unwrap();
-    assert_eq!(publication.evicted_snapshots, 1);
-    assert_eq!(publication.snapshots.front().unwrap().batch.id.sequence, 2);
+    assert_eq!(publication.evict, 1);
+    assert_eq!(state.snapshots[publication.evict].id.sequence, 2);
     // Deterministically expire between planning and commit, without relying on
     // a short sleep, scheduler timing, or allocator/deallocation speed.
-    let error = state.publish(publication, Instant::now()).err().unwrap();
+    let error = state
+        .publish(publication, &incoming, &mut sink.retired, Instant::now())
+        .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Timeout);
     assert_eq!(error.outcome, CommitOutcome::NotCommitted);
     drop(state);
@@ -331,13 +332,14 @@ fn publication_releases_the_history_lock_before_retired_batches_are_reclaimed() 
     let mut state = reader.shared.state.lock();
     let publication = state
         .prepare_publication(
-            &incoming,
             incoming.estimated_bytes(),
             reader.shared.retention,
             deadline(),
         )
         .unwrap();
-    let retired = state.publish(publication, deadline()).unwrap();
+    state
+        .publish(publication, &incoming, &mut sink.retired, deadline())
+        .unwrap();
     drop(state);
 
     // The new complete snapshot and eviction counters are already readable,
@@ -345,7 +347,7 @@ fn publication_releases_the_history_lock_before_retired_batches_are_reclaimed() 
     assert_eq!(reader.latest().unwrap().id, incoming.id);
     assert_eq!(reader.diagnostics().evicted_snapshots, 1);
     assert!(first_weak.upgrade().is_some());
-    drop(retired);
+    sink.retired.clear();
     assert!(first_weak.upgrade().is_none());
 }
 
@@ -506,4 +508,56 @@ fn complete_distribution_and_signed_gauge_snapshots_survive_publication() {
         sink.write(value.clone(), deadline()).unwrap();
         assert_eq!(reader.latest().unwrap(), value);
     }
+}
+
+#[test]
+fn wrapped_ring_seeks_gaps_and_retires_an_entire_prefix() {
+    let session = Uuid::new_v4();
+    let id = |sequence| BatchId {
+        source_session_id: session,
+        sequence,
+    };
+    let bytes = batch(session, 1).estimated_bytes();
+    let (mut sink, reader) = MemorySink::new(Retention {
+        max_snapshots: 5,
+        max_retained_bytes: 5 * bytes,
+    })
+    .unwrap();
+    for i in 1..=20 {
+        sink.write(batch(session, i * 2), deadline()).unwrap();
+    }
+    assert_eq!(reader.get(id(36)).unwrap().id, id(36));
+    assert!(matches!(
+        reader.get(id(35)),
+        Err(ReadError::NotRetained { .. })
+    ));
+    let page = reader.after(Some(id(35)), 2).unwrap();
+    assert_eq!(
+        page.snapshots
+            .iter()
+            .map(|b| b.id.sequence)
+            .collect::<Vec<_>>(),
+        [36, 38]
+    );
+    assert!(!page.retention_gap);
+    sink.write(page.snapshots[0].clone(), deadline()).unwrap();
+    assert_eq!(reader.diagnostics().duplicate_writes, 1);
+
+    // A larger valid batch forces eviction by bytes even after one count eviction.
+    let mut large = Arc::unwrap_or_clone(batch(session, 42)).into_data();
+    large
+        .rows
+        .reserve_exact(3 * bytes / std::mem::size_of::<Row>() + 1);
+    let large = Arc::new(Batch::from(large));
+    assert!((4 * bytes + 1..=5 * bytes).contains(&large.estimated_bytes()));
+    sink.write(large.clone(), deadline()).unwrap();
+    let stats = reader.diagnostics();
+    assert_eq!(stats.evicted_snapshots, 20);
+    assert_eq!(stats.max_evicted_sequence, 40);
+    assert_eq!(stats.evicted_bytes, (20 * bytes) as u64);
+    assert_eq!(stats.retained_snapshots, 1);
+    assert_eq!(stats.retained_bytes, large.estimated_bytes());
+    assert!(reader.after(Some(id(39)), 1).unwrap().retention_gap);
+    assert_eq!(reader.latest().unwrap(), large);
+    assert!(sink.retired.is_empty());
 }

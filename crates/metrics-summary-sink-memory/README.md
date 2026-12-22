@@ -10,11 +10,11 @@ Snapshots preserve collection completion `timestamp` and monotonic statistical
 History is ordered by source batch sequence. Reusing a retained ID with different
 time metadata is rejected as a content conflict.
 
-Retention planning caches each snapshot's byte estimate and prepares a replacement
-ring of `Arc` references; it never copies the retained batch data. Temporary ring
-metadata is bounded by `max_snapshots` entries. The deadline is checked throughout
-planning and immediately before publishing the entire replacement. An expired
-attempt leaves both history and retention diagnostics unchanged. Evicted batches
+Publication uses each validated batch's cached byte count to plan the prefix
+to evict. Only those references move from the ring into reusable storage.
+The writer checks its deadline while planning and again after reserving space,
+before changing visible history. Reads seek by sequence with binary search.
+An expired attempt leaves both history and retention diagnostics unchanged. Evicted batches
 are reclaimed after publication, outside the history lock. Rust deallocation
 cannot be interrupted and may delay the function's return past the deadline; an
 already successful publication still returns success.
