@@ -622,7 +622,7 @@ Collector 默认编译 `self-metrics` 功能，运行时默认关闭。将 `[sel
 
 ## 9. 算法与依赖选择
 
-t-digest 当前采用 `tdigest 1.0.1`。内部适配模块隔离插入、flush、merge 和 quantile 查询，第三方 digest 类型不进入公共存储模型。当前用外部单层 pending buffer 和 `merge_unsorted`，不同时使用库的 buffered push API。参数与升级需要通过统计 oracle 和性能回归验证。
+t-digest 当前采用 `tdigest 1.1.1`。内部适配模块隔离插入、flush、merge 和 quantile 查询，第三方 digest 类型不进入公共存储模型。当前用外部单层 pending buffer 和 `merge_unsorted`，不同时使用库的 buffered push API。参数与升级需要通过统计 oracle 和性能回归验证。
 
 当前 `tdigest` 文档提供增量插入、缓冲 flush 和 digest 合并。使用带内部 pending buffer 的实现时，查询质心、分位数或合并前必须遵循库的 flush 合同，避免遗漏尾部缓冲。[TDigest API](https://docs.rs/tdigest/latest/tdigest/struct.TDigest.html)
 

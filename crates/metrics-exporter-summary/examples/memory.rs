@@ -1,5 +1,5 @@
 //! Run with `cargo run -p metrics-exporter-summary --example memory`.
-use metrics_exporter_summary::{Builder, Config};
+use metrics_exporter_summary::{metrics, Builder, Config};
 use metrics_summary_sink_memory::{MemorySink, Retention};
 use std::{error::Error, time::Duration};
 
