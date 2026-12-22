@@ -70,19 +70,57 @@ pub struct DiagnosticsSnapshot {
     pub last_success_unix_ns: u64,
 }
 
+const ACCEPTED_STRIPES: usize = 64;
+
+#[repr(align(128))]
+struct PaddedAtomicU64(AtomicU64);
+
+pub(crate) struct StripedCounter {
+    stripes: [PaddedAtomicU64; ACCEPTED_STRIPES],
+}
+
+impl Default for StripedCounter {
+    fn default() -> Self {
+        Self {
+            stripes: [const { PaddedAtomicU64(AtomicU64::new(0)) }; ACCEPTED_STRIPES],
+        }
+    }
+}
+
+impl StripedCounter {
+    #[inline]
+    pub(crate) fn add(&self, stripe_key: u64, value: u64) {
+        let idx = (stripe_key as usize) & (ACCEPTED_STRIPES - 1);
+        // Increments are +1 per admitted sample, so per-stripe overflow is unreachable
+        // in practice; `sum()` still folds with `saturating_add`.
+        self.stripes[idx].0.fetch_add(value, Ordering::Relaxed);
+    }
+
+    pub(crate) fn sum(&self) -> u64 {
+        self.stripes.iter().fold(0u64, |acc, stripe| {
+            acc.saturating_add(stripe.0.load(Ordering::Relaxed))
+        })
+    }
+}
+
 macro_rules! diagnostics {
     ($($field:ident),* $(,)?) => {
         #[derive(Default)]
-        pub(crate) struct Diagnostics { $(pub $field: AtomicU64,)* }
+        pub(crate) struct Diagnostics {
+            pub accepted_histogram_samples: StripedCounter,
+            $(pub $field: AtomicU64,)*
+        }
         impl Diagnostics {
             pub fn snapshot(&self) -> DiagnosticsSnapshot {
-                DiagnosticsSnapshot { $($field: self.$field.load(Ordering::Relaxed),)* }
+                DiagnosticsSnapshot {
+                    accepted_histogram_samples: self.accepted_histogram_samples.sum(),
+                    $($field: self.$field.load(Ordering::Relaxed),)*
+                }
             }
         }
     };
 }
 diagnostics!(
-    accepted_histogram_samples,
     invalid_samples,
     arithmetic_overflows,
     registrations_rejected,

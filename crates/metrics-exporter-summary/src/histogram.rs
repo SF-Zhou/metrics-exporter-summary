@@ -2,11 +2,12 @@ use crate::{
     diagnostics::add,
     registry::{Series, Shared},
 };
+use hashbrown::{hash_map::Entry, HashMap};
 use metrics::HistogramFn;
 use parking_lot::Mutex;
 use std::{
     cell::RefCell,
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Weak,
@@ -16,6 +17,8 @@ use tdigest::TDigest;
 use uuid::Uuid;
 
 // Shared per OS thread across ALL recorder instances, independent of TLS eviction.
+// N.B. Fixed-capacity FIFO eviction keeps hot cache hits read-only (`RefCell::try_borrow`); threads
+// recording more than 1024 active histograms concurrently fall back to `Registry::shards` without dropping samples.
 const TLS_CACHE_CAPACITY: usize = 1024;
 const MAX_EXACT_DIGEST_COUNT: u64 = 1 << 53;
 static NEXT_THREAD: AtomicU64 = AtomicU64::new(1);
@@ -47,7 +50,7 @@ impl ThreadState {
         }
     }
     fn insert(&mut self, key: (Uuid, u64), shard: &Arc<Shard>) {
-        if let std::collections::hash_map::Entry::Occupied(mut entry) = self.cache.entry(key) {
+        if let Entry::Occupied(mut entry) = self.cache.entry(key) {
             entry.insert(Arc::downgrade(shard));
             return;
         }
@@ -113,13 +116,19 @@ impl HistogramHandle {
     fn shard(&self) -> Option<Arc<Shard>> {
         let key = (self.shared.session, self.series.id);
         let result = THREAD_STATE.try_with(|cell| {
+            {
+                let Ok(tls) = cell.try_borrow() else {
+                    add(&self.shared.diagnostics.tls_rejections, 1);
+                    return None;
+                };
+                if let Some(shard) = tls.cache.get(&key).and_then(Weak::upgrade) {
+                    return Some(shard);
+                }
+            }
             let Ok(mut tls) = cell.try_borrow_mut() else {
                 add(&self.shared.diagnostics.tls_rejections, 1);
                 return None;
             };
-            if let Some(shard) = tls.cache.get(&key).and_then(Weak::upgrade) {
-                return Some(shard);
-            }
             let Some(producer) = tls.producer.clone() else {
                 add(&self.shared.diagnostics.tls_rejections, 1);
                 return None;
@@ -171,6 +180,8 @@ impl HistogramFn for HistogramHandle {
             return;
         }
         if !value.is_finite() {
+            // N.B. Unsynchronized with `close_admission()`: a concurrent nonfinite call at shutdown
+            // may increment `invalid_samples` without affecting exported samples or batches.
             add(&self.shared.diagnostics.invalid_samples, 1);
             return;
         }
@@ -200,7 +211,10 @@ impl HistogramFn for HistogramHandle {
         if state.pending.len() >= self.shared.config.buffer_capacity {
             state.compress();
         }
-        add(&self.shared.diagnostics.accepted_histogram_samples, 1);
+        self.shared
+            .diagnostics
+            .accepted_histogram_samples
+            .add(shard.producer.id, 1);
     }
     fn record_many(&self, value: f64, count: usize) {
         // Explicitly O(n), matching metrics' default semantics, with lock release

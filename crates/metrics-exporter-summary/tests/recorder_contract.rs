@@ -942,3 +942,34 @@ fn invalid_limits_fail_before_starting_workers_or_allocating_control_queues() {
             .is_err());
     }
 }
+
+#[test]
+fn striped_accepted_histogram_samples_conserves_across_wrapping_threads() {
+    // Verify >64 producer threads wrap `producer.id & 63` without losing samples
+    // and publish `accepted_histogram_samples` immediately before flush().
+    const THREADS: usize = 72;
+    const SAMPLES_PER_THREAD: usize = 50;
+    let (recorder, control, reader) = setup(Config::default());
+    let histogram = metrics::with_local_recorder(&recorder, || metrics::histogram!("striped"));
+    thread::scope(|scope| {
+        for i in 0..THREADS {
+            let histogram = histogram.clone();
+            scope.spawn(move || {
+                for j in 0..SAMPLES_PER_THREAD {
+                    histogram.record((i + j + 1) as f64);
+                }
+            });
+        }
+    });
+    assert_eq!(
+        control.diagnostics().accepted_histogram_samples,
+        (THREADS * SAMPLES_PER_THREAD) as u64
+    );
+    let report = control.shutdown(WAIT).unwrap();
+    assert!(report.is_success());
+    assert_eq!(control.diagnostics().active_shards, 0);
+    assert_eq!(
+        reader.get(report.target).unwrap().histogram_samples(),
+        (THREADS * SAMPLES_PER_THREAD) as u64
+    );
+}
