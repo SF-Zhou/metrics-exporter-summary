@@ -13,18 +13,18 @@
 //! Gauge value, or Histogram summary. Empty Histogram windows have no row; empty
 //! batches remain valid. The histogram mean is `sum / count`.
 //!
-//! Public model fields and Serde deserialization do not automatically validate
-//! data. Call [`Batch::validate`] before admitting a manually constructed or
+//! Assemble a [`BatchData`] and convert it to a read-only [`Batch`]. Call
+//! [`Batch::validate`] before admitting a manually constructed or
 //! deserialized batch; [`ValidationLimits`] bounds text, cardinality, and retained
 //! memory. The bundled protocol and sinks perform these checks at their boundaries.
 //!
 //! ```
 //! use metrics_summary_core::{
-//!     Batch, BatchId, MetricValue, Row, Source, ValidationLimits, MODEL_VERSION,
+//!     Batch, BatchData, BatchId, MetricValue, Row, Source, ValidationLimits, MODEL_VERSION,
 //! };
 //! use uuid::Uuid;
 //!
-//! let batch = Batch {
+//! let batch = Batch::from(BatchData {
 //!     model_version: MODEL_VERSION,
 //!     id: BatchId { source_session_id: Uuid::new_v4(), sequence: 1 },
 //!     source: Source {
@@ -42,7 +42,7 @@
 //!         unit: None,
 //!         value: MetricValue::CounterDelta { delta_value: 42 },
 //!     }],
-//! };
+//! });
 //! batch.validate(&ValidationLimits::default())?;
 //! # Ok::<(), metrics_summary_core::ValidationError>(())
 //! ```
@@ -55,8 +55,8 @@
 //!
 //! # Timing and delivery
 //!
-//! [`Batch::timestamp`] is collection-completion Unix nanoseconds, while
-//! [`Batch::duration_ns`] is its monotonic statistical span. Wall-clock rollback
+//! [`BatchData::timestamp`] is collection-completion Unix nanoseconds, while
+//! [`BatchData::duration_ns`] is its monotonic statistical span. Wall-clock rollback
 //! can reverse timestamp order; [`BatchId`] defines transport identity and its
 //! sequence establishes order within one source session.
 //! Neither metadata field guarantees exactly synchronized shard boundaries.
@@ -80,7 +80,13 @@
 #![warn(missing_docs)]
 
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fmt, mem::size_of, sync::Arc, time::Instant};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    mem::size_of,
+    sync::{Arc, OnceLock},
+    time::Instant,
+};
 use uuid::Uuid;
 
 /// Version of the in-memory data model, independent of transport and table versions.
@@ -160,7 +166,7 @@ impl Source {
         )?;
         checked_map(
             "source.attributes",
-            &self.attributes,
+            self.attributes.iter(),
             limits.max_source_attributes,
             limits.max_attribute_key_bytes,
             limits.max_attribute_value_bytes,
@@ -177,13 +183,92 @@ pub struct BatchId {
     pub sequence: u64,
 }
 
-/// A complete collection round, including empty rounds.
+/// An immutable collection round. Read its fields through [`BatchData`].
+///
+/// The first successful [`Batch::validate`] caches the limits and retained
+/// size. This process-local cache never participates in equality or serialization.
+/// Pass an `Arc<Batch>` between stages and retries to reuse the check.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Batch {
+    data: BatchData,
+    #[serde(skip)]
+    checked: OnceLock<Validation>,
+}
+
+#[derive(Debug)]
+struct Validation {
+    limits: ValidationLimits,
+    bytes: usize,
+}
+
+impl From<BatchData> for Batch {
+    fn from(data: BatchData) -> Self {
+        Self {
+            data,
+            checked: OnceLock::new(),
+        }
+    }
+}
+
+impl std::ops::Deref for Batch {
+    type Target = BatchData;
+    fn deref(&self) -> &Self::Target {
+        &self.data
+    }
+}
+
+impl PartialEq for Batch {
+    fn eq(&self, other: &Self) -> bool {
+        self.data == other.data
+    }
+}
+
+impl Clone for Batch {
+    fn clone(&self) -> Self {
+        // Cloning a Vec or String can change its capacity and retained size.
+        Self::from(self.data.clone())
+    }
+}
+
+impl Batch {
+    /// Recovers the editable payload, discarding any cached validation.
+    pub fn into_data(self) -> BatchData {
+        self.data
+    }
+
+    /// Conservative retained size. Constant time after successful validation.
+    pub fn estimated_bytes(&self) -> usize {
+        self.checked
+            .get()
+            .map_or_else(|| self.data.estimated_bytes(), |v| v.bytes)
+    }
+
+    /// Checks the complete model and its retained size before admission.
+    ///
+    /// Additional consumers with identical limits can skip the scan. Different
+    /// limits always trigger full validation, even for a previously accepted batch.
+    pub fn validate(&self, limits: &ValidationLimits) -> Result<(), ValidationError> {
+        if self.checked.get().is_some_and(|v| &v.limits == limits) {
+            return Ok(());
+        }
+        let bytes = self.data.validate(limits)?;
+        self.checked.get_or_init(|| Validation {
+            limits: limits.clone(),
+            bytes,
+        });
+        Ok(())
+    }
+}
+
+/// Editable fields for a complete collection round, including empty rounds.
+/// Convert to an immutable [`Batch`] with [`Batch::from`] before admission.
 ///
 /// The completion timestamp may move backwards with the wall clock. The statistical
 /// span is measured independently with a monotonic clock. Use [`BatchId::sequence`]
 /// for ordering; neither time field determines identity.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Batch {
+pub struct BatchData {
     /// Data-model version; currently [`MODEL_VERSION`].
     pub model_version: u32,
     /// Original source identity.
@@ -200,14 +285,14 @@ pub struct Batch {
     pub rows: Vec<Row>,
 }
 
-impl Batch {
+impl BatchData {
     /// Conservative retained-memory estimate, including unused vector and string capacity.
     ///
     /// This estimate includes allocator headroom, map nodes and an `Arc` header;
     /// it is a budget unit, not a promise about a particular allocator's resident size.
     pub fn estimated_bytes(&self) -> usize {
         self.rows.iter().fold(
-            size_of::<Self>()
+            size_of::<Batch>()
                 .saturating_add(12 * size_of::<usize>())
                 .saturating_add(
                     self.source
@@ -234,7 +319,7 @@ impl Batch {
     /// Validation checks retained memory as well as the length of every variable
     /// field. Every signed timestamp and unsigned duration is valid, including a
     /// zero duration; wall-clock ordering is intentionally unrestricted.
-    pub fn validate(&self, limits: &ValidationLimits) -> Result<(), ValidationError> {
+    fn validate(&self, limits: &ValidationLimits) -> Result<usize, ValidationError> {
         if self.model_version != MODEL_VERSION {
             return Err(ValidationError::new(
                 "model_version",
@@ -256,7 +341,8 @@ impl Batch {
         if self.rows.len() > limits.max_rows {
             return Err(ValidationError::new("rows", "row count exceeds limit"));
         }
-        if self.estimated_bytes() > limits.max_batch_bytes {
+        let bytes = self.estimated_bytes();
+        if bytes > limits.max_batch_bytes {
             return Err(ValidationError::new(
                 "batch",
                 "estimated memory exceeds limit",
@@ -273,20 +359,23 @@ impl Batch {
                     "duplicate metric ID",
                 ));
             }
-            let labels = effective_label_refs(&self.source, &row.labels, limits)?;
+            let labels = row.labels.effective(&self.source, limits)?;
             // Counter and Gauge share the scalar storage table. They must not
             // acquire indistinguishable names/labels merely through different IDs.
             let distribution = row.value.kind() == MetricKind::Histogram;
-            if !identities.insert((distribution, row.name.as_str(), labels)) {
+            if !identities.insert((distribution, row.name.as_ref(), labels)) {
                 return Err(ValidationError::new(
                     "rows.labels",
                     "duplicate scalar or distribution name and effective labels",
                 ));
             }
         }
-        Ok(())
+        Ok(bytes)
     }
 }
+
+mod labels;
+pub use labels::{effective_labels, Labels};
 
 /// One metric series' complete summary or scalar snapshot.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -294,10 +383,10 @@ pub struct Row {
     /// Stable, nonzero recorder-local series ID, never reused during the session.
     pub metric_id: u64,
     /// Original metric name.
-    pub name: String,
+    pub name: Arc<str>,
     /// Explicit labels. Missing host/instance inherit source values; other absent
     /// labels remain absent. See [`effective_labels`].
-    pub labels: BTreeMap<String, String>,
+    pub labels: Labels,
     /// Optional declared unit, without implicit conversion.
     pub unit: Option<String>,
     /// Instrument-specific sample or summary.
@@ -308,8 +397,9 @@ impl Row {
     /// Conservative estimate of owned row memory, including allocation capacities.
     pub fn estimated_bytes(&self) -> usize {
         size_of::<Self>()
-            .saturating_add(string_heap_bytes(&self.name))
-            .saturating_add(map_heap_bytes(&self.labels))
+            .saturating_add(self.name.len())
+            .saturating_add(2 * size_of::<usize>() + 32) // Arc header and allocator headroom
+            .saturating_add(self.labels.heap_bytes())
             .saturating_add(self.unit.as_ref().map_or(0, string_heap_bytes))
     }
 
@@ -323,14 +413,7 @@ impl Row {
             ));
         }
         checked_text("row.name", &self.name, limits.max_name_bytes, true)?;
-        checked_map(
-            "row.labels",
-            &self.labels,
-            limits.max_labels,
-            limits.max_label_key_bytes,
-            limits.max_label_value_bytes,
-        )?;
-        checked_label_keys(&self.labels)?;
+        self.labels.validate(limits)?;
         if let Some(unit) = &self.unit {
             checked_text("row.unit", unit, limits.max_unit_bytes, true)?;
         }
@@ -511,78 +594,6 @@ impl ValidationLimits {
     }
 }
 
-fn checked_label_keys(labels: &BTreeMap<String, String>) -> Result<(), ValidationError> {
-    if labels.keys().any(|name| name.chars().any(char::is_control)) {
-        return Err(ValidationError::new(
-            "row.labels",
-            "label keys must not contain control characters",
-        ));
-    }
-    Ok(())
-}
-
-fn effective_label_refs<'a>(
-    source: &'a Source,
-    labels: &'a BTreeMap<String, String>,
-    limits: &ValidationLimits,
-) -> Result<BTreeMap<&'a str, &'a str>, ValidationError> {
-    let count = labels
-        .len()
-        .saturating_add(usize::from(!labels.contains_key("host")))
-        .saturating_add(usize::from(!labels.contains_key("instance")));
-    if count > limits.max_labels {
-        return Err(ValidationError::new(
-            "row.labels",
-            "entry count including default labels exceeds limit",
-        ));
-    }
-    let mut effective: BTreeMap<_, _> = labels
-        .iter()
-        .map(|(name, value)| (name.as_str(), value.as_str()))
-        .collect();
-    effective.entry("host").or_insert(source.hostname.as_str());
-    effective
-        .entry("instance")
-        .or_insert(source.instance.as_str());
-    for (name, value) in &effective {
-        checked_text("row.labels.key", name, limits.max_label_key_bytes, true)?;
-        checked_text(
-            "row.labels.value",
-            value,
-            limits.max_label_value_bytes,
-            *name == "host",
-        )?;
-    }
-    Ok(effective)
-}
-
-/// Preserves all explicit labels and fills missing `host` from [`Source::hostname`]
-/// and `instance` from [`Source::instance`]. No other labels are added. Explicit
-/// values take precedence; the final `host` must be nonempty.
-///
-/// Rejects invalid source metadata, empty or control-character label keys, and
-/// labels exceeding their count or text limits after defaults are applied.
-/// It does not alter the original row.
-pub fn effective_labels(
-    source: &Source,
-    labels: &BTreeMap<String, String>,
-    limits: &ValidationLimits,
-) -> Result<BTreeMap<String, String>, ValidationError> {
-    source.validate(limits)?;
-    checked_map(
-        "row.labels",
-        labels,
-        limits.max_labels,
-        limits.max_label_key_bytes,
-        limits.max_label_value_bytes,
-    )?;
-    checked_label_keys(labels)?;
-    Ok(effective_label_refs(source, labels, limits)?
-        .into_iter()
-        .map(|(name, value)| (name.to_owned(), value.to_owned()))
-        .collect())
-}
-
 /// A rejected field and its validation failure, without copying potentially large input.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidationError {
@@ -742,9 +753,9 @@ fn checked_text(
     Ok(())
 }
 
-fn checked_map(
+fn checked_map<'a>(
     field: &str,
-    map: &BTreeMap<String, String>,
+    map: impl ExactSizeIterator<Item = (&'a String, &'a String)>,
     maximum: usize,
     max_key: usize,
     max_value: usize,

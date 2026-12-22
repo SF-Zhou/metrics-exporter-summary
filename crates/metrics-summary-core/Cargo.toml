@@ -14,7 +14,7 @@ documentation = "https://docs.rs/metrics-summary-core"
 all-features = true
 
 [dependencies]
-serde.workspace = true
+serde = { workspace = true, features = ["rc"] }
 uuid.workspace = true
 hostname.workspace = true
 

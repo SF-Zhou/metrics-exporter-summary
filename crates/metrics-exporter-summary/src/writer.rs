@@ -27,6 +27,7 @@ impl Losses {
 pub(crate) enum Work {
     Data {
         batch: Arc<Batch>,
+        bytes: usize,
         born: Instant,
     },
     Barrier {
@@ -60,7 +61,7 @@ impl Queue {
         }
         state.batches += 1;
         state.bytes += bytes;
-        state.items.push_back(Work::Data { batch, born });
+        state.items.push_back(Work::Data { batch, bytes, born });
         shared
             .diagnostics
             .queued_batches
@@ -95,10 +96,10 @@ impl Queue {
             self.ready.wait(&mut state);
         }
     }
-    fn release(&self, shared: &Shared, batch: &Batch) {
+    fn release(&self, shared: &Shared, bytes: usize) {
         let mut state = self.state.lock();
         state.batches = state.batches.saturating_sub(1);
-        state.bytes = state.bytes.saturating_sub(batch.estimated_bytes());
+        state.bytes = state.bytes.saturating_sub(bytes);
         shared
             .diagnostics
             .queued_batches
@@ -147,7 +148,7 @@ pub(crate) fn run(runtime: Arc<Runtime>, mut sink: Box<dyn Sink>) {
     let mut poisoned = false;
     while let Some(work) = runtime.queue.pop() {
         match work {
-            Work::Data { batch, born } => {
+            Work::Data { batch, bytes, born } => {
                 let started = Instant::now();
                 let result = if poisoned {
                     Err(panic_error())
@@ -177,7 +178,7 @@ pub(crate) fn run(runtime: Arc<Runtime>, mut sink: Box<dyn Sink>) {
                         record_drop(shared, &batch);
                     }
                 }
-                runtime.queue.release(shared, &batch);
+                runtime.queue.release(shared, bytes);
             }
             Work::Barrier {
                 ticket,

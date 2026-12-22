@@ -68,7 +68,7 @@ impl Drop for Database {
     }
 }
 fn batch(hostname: &str, sequence: u64) -> Arc<Batch> {
-    Arc::new(Batch {
+    Arc::new(Batch::from(metrics_summary_core::BatchData {
         model_version: MODEL_VERSION,
         id: BatchId {
             source_session_id: Uuid::new_v4(),
@@ -86,7 +86,7 @@ fn batch(hostname: &str, sequence: u64) -> Arc<Batch> {
             Row {
                 metric_id: 1,
                 name: "rpc.client.duration".into(),
-                labels: BTreeMap::from([("tag".into(), "/api".into())]),
+                labels: [("tag".into(), "/api".into())].into(),
                 unit: Some("seconds".into()),
                 value: MetricValue::HistogramSummary {
                     count: 3,
@@ -102,7 +102,7 @@ fn batch(hostname: &str, sequence: u64) -> Arc<Batch> {
             Row {
                 metric_id: 2,
                 name: "count".into(),
-                labels: BTreeMap::new(),
+                labels: Default::default(),
                 unit: None,
                 value: MetricValue::CounterDelta {
                     delta_value: i64::MAX as u64,
@@ -111,14 +111,14 @@ fn batch(hostname: &str, sequence: u64) -> Arc<Batch> {
             Row {
                 metric_id: 3,
                 name: "queue".into(),
-                labels: BTreeMap::new(),
+                labels: Default::default(),
                 unit: None,
                 value: MetricValue::GaugeSnapshot {
                     current_value: i64::MIN,
                 },
             },
         ],
-    })
+    }))
 }
 fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(30)
@@ -188,8 +188,9 @@ fn actual_server_schema_precision_direct_group_retry_async_and_partial_failure()
         database.query(&format!("SYSTEM STOP MERGES {}.{table}", database.name));
     }
     let first = batch("worker-a", 9_007_199_254_740_993);
-    let mut second = batch("worker-b", 99);
-    Arc::make_mut(&mut second).duration_ns = 0;
+    let mut second = Arc::unwrap_or_clone(batch("worker-b", 99)).into_data();
+    second.duration_ns = 0;
+    let second = Arc::new(Batch::from(second));
     let mut direct = ClickHouseSink::new(database.config(false)).unwrap();
     direct.write(first.clone(), deadline()).unwrap();
     direct.write(first.clone(), deadline()).unwrap();
@@ -264,14 +265,12 @@ fn actual_server_schema_precision_direct_group_retry_async_and_partial_failure()
 
     // Labels need matching columns on the table receiving each row, without any
     // application-side key configuration. Missing columns reject the whole group.
-    let mut missing = (*batch("missing-column", 499)).clone();
-    missing.rows[0]
-        .labels
-        .insert("region".into(), "cn-a".into());
+    let mut missing = (*batch("missing-column", 499)).clone().into_data();
+    missing.rows[0].labels = missing.rows[0].labels.with("region".into(), "cn-a".into());
     assert_eq!(
         ClickHouseBatchWriter::new(database.config(false))
             .unwrap()
-            .write_group(&[Arc::new(missing)], deadline())
+            .write_group(&[Arc::new(Batch::from(missing))], deadline())
             .unwrap_err()
             .outcome,
         CommitOutcome::NotCommitted
@@ -287,9 +286,9 @@ fn actual_server_schema_precision_direct_group_retry_async_and_partial_failure()
     let mut extra_writer = ClickHouseBatchWriter::new(extra_config).unwrap();
     // Memory is deliberate: engine/sort/partition/TTL choices are not our schema contract.
     extra_writer.verify_schema(deadline()).unwrap();
-    let mut extra_batch = (*batch("source-host", 500)).clone();
+    let mut extra_batch = (*batch("source-host", 500)).clone().into_data();
     for row in &mut extra_batch.rows {
-        row.labels = BTreeMap::from([
+        row.labels = [
             ("host".into(), "label-host".into()),
             ("instance".into(), "label-instance".into()),
             ("pod".into(), "pod-x".into()),
@@ -297,22 +296,23 @@ fn actual_server_schema_precision_direct_group_retry_async_and_partial_failure()
             ("uid".into(), "user-1".into()),
             ("region".into(), "cn-a".into()),
             ("application".into(), "user-label-app".into()),
-        ]);
+        ]
+        .into();
     }
-    extra_batch.rows[0]
+    extra_batch.rows[0].labels = extra_batch.rows[0]
         .labels
-        .insert("method".into(), "GET".into());
-    extra_batch.rows[1]
+        .with("method".into(), "GET".into());
+    extra_batch.rows[1].labels = extra_batch.rows[1]
         .labels
-        .insert("type".into(), "requests".into());
+        .with("type".into(), "requests".into());
     let mut second_gauge = extra_batch.rows[2].clone();
     second_gauge.metric_id = 4;
-    second_gauge.labels.insert("region".into(), "cn-b".into());
+    second_gauge.labels = second_gauge.labels.with("region".into(), "cn-b".into());
     second_gauge.value = MetricValue::GaugeSnapshot {
         current_value: 9_007_199_254_740_993,
     };
     extra_batch.rows.push(second_gauge);
-    let extra_batch = Arc::new(extra_batch);
+    let extra_batch = Arc::new(Batch::from(extra_batch));
     assert_eq!(
         direct
             .write(extra_batch.clone(), deadline())
@@ -349,14 +349,14 @@ fn actual_server_schema_precision_direct_group_retry_async_and_partial_failure()
         "ALTER TABLE {}.counters_extra ADD COLUMN `route.name` String DEFAULT '/default'",
         database.name
     ));
-    let mut late = (*batch("late-key", 504)).clone();
+    let mut late = (*batch("late-key", 504)).clone().into_data();
     late.rows.remove(0);
-    late.rows[0]
+    late.rows[0].labels = late.rows[0]
         .labels
-        .insert("route.name".into(), "/ready".into());
-    late.rows[1].labels.insert("zone".into(), "cn-b".into());
+        .with("route.name".into(), "/ready".into());
+    late.rows[1].labels = late.rows[1].labels.with("zone".into(), "cn-b".into());
     extra_writer
-        .write_group(&[Arc::new(late)], deadline())
+        .write_group(&[Arc::new(Batch::from(late))], deadline())
         .unwrap();
     assert_eq!(database.query(&format!("SELECT metricName, host, instance, `route.name`, zone FROM {}.counters_extra WHERE host = 'late-key' ORDER BY metricName", database.name)).trim_end_matches('\n'), "count\tlate-key\tpod\t/ready\t\nqueue\tlate-key\tpod\t/default\tcn-b");
     assert_eq!(database.query(&format!("SELECT count() FROM system.columns WHERE database = '{}' AND table = 'distributions_extra' AND name = 'route.name'", database.name)).trim(), "0");
@@ -366,10 +366,10 @@ fn actual_server_schema_precision_direct_group_retry_async_and_partial_failure()
         database.name
     ));
     for label in ["bad_label", "val", "TIMESTAMP", "metricName"] {
-        let mut rejected = (*batch("invalid-label", 505)).clone();
-        rejected.rows[1].labels.insert(label.into(), "7".into());
+        let mut rejected = (*batch("invalid-label", 505)).clone().into_data();
+        rejected.rows[1].labels = rejected.rows[1].labels.with(label.into(), "7".into());
         let error = extra_writer
-            .write_group(&[Arc::new(rejected)], deadline())
+            .write_group(&[Arc::new(Batch::from(rejected))], deadline())
             .unwrap_err();
         assert_eq!(error.outcome, CommitOutcome::NotCommitted);
     }
@@ -395,21 +395,21 @@ fn actual_server_schema_precision_direct_group_retry_async_and_partial_failure()
             u64::MAX,
         ),
     ] {
-        let mut boundary = (*batch("boundary", sequence)).clone();
+        let mut boundary = (*batch("boundary", sequence)).clone().into_data();
         boundary.timestamp = nanos;
         boundary.duration_ns = duration_ns;
         extra_writer
-            .write_group(&[Arc::new(boundary)], deadline())
+            .write_group(&[Arc::new(Batch::from(boundary))], deadline())
             .unwrap();
     }
     assert_eq!(database.query(&format!("SELECT DISTINCT toUnixTimestamp(TIMESTAMP) FROM {}.counters_extra WHERE host = 'boundary' ORDER BY 1", database.name)).trim(), "0\n4294967295");
     assert_eq!(database.query(&format!("SELECT DISTINCT toUnixTimestamp(TIMESTAMP) FROM {}.distributions_extra WHERE host = 'boundary' ORDER BY 1", database.name)).trim(), "0\n4294967295");
     for nanos in [-1, (i64::from(u32::MAX) + 1) * 1_000_000_000] {
-        let mut rejected = (*batch("out-of-range", 503)).clone();
+        let mut rejected = (*batch("out-of-range", 503)).clone().into_data();
         rejected.timestamp = nanos;
         assert_eq!(
             extra_writer
-                .write_group(&[Arc::new(rejected)], deadline())
+                .write_group(&[Arc::new(Batch::from(rejected))], deadline())
                 .unwrap_err()
                 .outcome,
             CommitOutcome::NotCommitted

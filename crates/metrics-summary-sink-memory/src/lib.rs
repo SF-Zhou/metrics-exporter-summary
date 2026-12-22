@@ -34,20 +34,20 @@
 //! # Publish a manually constructed batch
 //!
 //! ```
-//! use metrics_summary_core::{Batch, BatchId, Sink, Source, MODEL_VERSION};
+//! use metrics_summary_core::{Batch, BatchData, BatchId, Sink, Source, MODEL_VERSION};
 //! use metrics_summary_sink_memory::{MemorySink, Retention};
 //! use std::{sync::Arc, time::{Duration, Instant}};
 //! use uuid::Uuid;
 //!
 //! let (mut sink, reader) = MemorySink::new(Retention::default())?;
-//! let batch = Arc::new(Batch {
+//! let batch = Arc::new(Batch::from(BatchData {
 //!     model_version: MODEL_VERSION,
 //!     id: BatchId { source_session_id: Uuid::new_v4(), sequence: 1 },
 //!     source: Source::new("worker", "worker-1")?,
 //!     timestamp: 2,
 //!     duration_ns: 1,
 //!     rows: Vec::new(), // An empty collection is still a complete snapshot.
-//! });
+//! }));
 //! sink.write(batch.clone(), Instant::now() + Duration::from_secs(1))?;
 //! assert_eq!(reader.get(batch.id)?.id, batch.id);
 //! drop(sink);

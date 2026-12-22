@@ -95,8 +95,8 @@
 //! Gauge need distinct names for the same labels. Storage sinks may impose their
 //! own column mapping requirements.
 //!
-//! [`Batch::timestamp`] is collection-finish Unix nanoseconds and
-//! [`Batch::duration_ns`] is the monotonic span since the previous completion.
+//! [`BatchData::timestamp`] is collection-finish Unix nanoseconds and
+//! [`BatchData::duration_ns`] is the monotonic span since the previous completion.
 //! Shards close one at a time, so sample boundaries are approximate. Retries
 //! preserve both fields.
 //!
@@ -141,8 +141,8 @@ pub use config::{BuildError, Config};
 pub use control::{Control, ControlError, FlushReport, Lifecycle};
 pub use diagnostics::{DiagnosticsSnapshot, LastWriteError};
 pub use metrics_summary_core::{
-    Batch, BatchId, CompletionBoundary, MetricKind, MetricValue, Row, Sink, Source,
-    ValidationLimits,
+    Batch, BatchData, BatchId, CompletionBoundary, Labels, MetricKind, MetricValue, Row, Sink,
+    Source, ValidationLimits,
 };
 pub use operation::{OperationGuard, OperationMetrics, RegistrationError};
 pub use registry::{Builder, SummaryRecorder};

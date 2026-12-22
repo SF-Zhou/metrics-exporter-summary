@@ -11,7 +11,7 @@ use std::{
 };
 use uuid::Uuid;
 fn batch() -> Arc<Batch> {
-    Arc::new(Batch {
+    Arc::new(Batch::from(metrics_summary_core::BatchData {
         model_version: 1,
         id: BatchId {
             source_session_id: Uuid::new_v4(),
@@ -29,11 +29,12 @@ fn batch() -> Arc<Batch> {
             Row {
                 metric_id: 1,
                 name: "requests".into(),
-                labels: BTreeMap::from([
+                labels: [
                     ("route".into(), "/read".into()),
                     ("http.method".into(), "GET".into()),
                     ("区域".into(), "华东".into()),
-                ]),
+                ]
+                .into(),
                 unit: None,
                 value: MetricValue::CounterDelta {
                     delta_value: i64::MAX as u64,
@@ -42,7 +43,7 @@ fn batch() -> Arc<Batch> {
             Row {
                 metric_id: 2,
                 name: "signed_gauge".into(),
-                labels: BTreeMap::new(),
+                labels: Default::default(),
                 unit: None,
                 value: MetricValue::GaugeSnapshot {
                     current_value: i64::MIN,
@@ -51,7 +52,7 @@ fn batch() -> Arc<Batch> {
             Row {
                 metric_id: 3,
                 name: "latency_ns".into(),
-                labels: BTreeMap::from([("statusCode".into(), "200".into())]),
+                labels: [("statusCode".into(), "200".into())].into(),
                 unit: Some("nanoseconds".into()),
                 value: MetricValue::HistogramSummary {
                     count: 4,
@@ -65,7 +66,7 @@ fn batch() -> Arc<Batch> {
                 },
             },
         ],
-    })
+    }))
 }
 fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(2)
@@ -290,10 +291,10 @@ fn tcp_accepts_loopback_and_remote_socket_addresses_without_opt_in() {
 #[test]
 fn invalid_labels_are_rejected_before_remote_connection() {
     for key in ["", "route\n"] {
-        let mut value = (*batch()).clone();
-        value.rows[0].labels.insert(key.into(), "/read".into());
+        let mut value = (*batch()).clone().into_data();
+        value.rows[0].labels = value.rows[0].labels.with(key.into(), "/read".into());
         let error = sink("http://127.0.0.1:1/v1/batches".into())
-            .write(Arc::new(value), deadline())
+            .write(Arc::new(Batch::from(value)), deadline())
             .unwrap_err();
         assert_eq!(error.kind, ErrorKind::Permanent);
         assert_eq!(error.outcome, CommitOutcome::NotCommitted);

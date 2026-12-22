@@ -10,7 +10,6 @@ use metrics_summary_sink_clickhouse::{
 };
 use metrics_summary_sink_remote::{AckPolicy, Endpoint, RemoteConfig, RemoteSink};
 use std::{
-    collections::BTreeMap,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -219,7 +218,7 @@ fn recorder_http_tcp_both_ack_policies_and_retry_identity_reach_real_clickhouse(
         .trim()
         .parse()
         .unwrap();
-    let replay = Arc::new(Batch {
+    let replay = Arc::new(Batch::from(metrics_summary_core::BatchData {
         model_version: MODEL_VERSION,
         id: BatchId {
             source_session_id: Uuid::new_v4(),
@@ -232,7 +231,7 @@ fn recorder_http_tcp_both_ack_policies_and_retry_identity_reach_real_clickhouse(
             Row {
                 metric_id: 1,
                 name: "replayed.requests".into(),
-                labels: BTreeMap::from([("uid".into(), "alpha".into())]),
+                labels: [("uid".into(), "alpha".into())].into(),
                 unit: None,
                 value: MetricValue::CounterDelta {
                     delta_value: i64::MAX as u64,
@@ -241,12 +240,12 @@ fn recorder_http_tcp_both_ack_policies_and_retry_identity_reach_real_clickhouse(
             Row {
                 metric_id: 2,
                 name: "replayed.requests".into(),
-                labels: BTreeMap::from([("uid".into(), "beta".into())]),
+                labels: [("uid".into(), "beta".into())].into(),
                 unit: None,
                 value: MetricValue::CounterDelta { delta_value: 42 },
             },
         ],
-    });
+    }));
     if proxy.is_some() {
         let mut missing_root = RemoteConfig::new(Endpoint::Http(http.clone()));
         missing_root.bearer_token = Some("local-integration-test-token".into());

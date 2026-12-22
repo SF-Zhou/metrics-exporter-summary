@@ -1,6 +1,6 @@
 use super::*;
 fn batch() -> Batch {
-    Batch {
+    Batch::from(metrics_summary_core::BatchData {
         model_version: 1,
         id: BatchId {
             source_session_id: Uuid::new_v4(),
@@ -17,28 +17,28 @@ fn batch() -> Batch {
         rows: vec![Row {
             metric_id: u64::MAX,
             name: "counter".into(),
-            labels: BTreeMap::from([("pod".into(), "a".into())]),
+            labels: [("pod".into(), "a".into())].into(),
             unit: None,
             value: MetricValue::CounterDelta {
                 delta_value: i64::MAX as u64,
             },
         }],
-    }
+    })
 }
 #[test]
 fn roundtrip_u64_uuid_hostname_and_all_kinds() {
-    let mut batch = batch();
+    let mut batch = batch().into_data();
     batch.rows.push(Row {
         metric_id: 2,
         name: "gauge".into(),
-        labels: BTreeMap::new(),
+        labels: Default::default(),
         unit: Some("seconds".into()),
         value: MetricValue::GaugeSnapshot { current_value: -1 },
     });
     batch.rows.push(Row {
         metric_id: 3,
         name: "histogram".into(),
-        labels: BTreeMap::new(),
+        labels: Default::default(),
         unit: None,
         value: MetricValue::HistogramSummary {
             count: 2,
@@ -51,6 +51,7 @@ fn roundtrip_u64_uuid_hostname_and_all_kinds() {
             max: 2.0,
         },
     });
+    let batch = Batch::from(batch);
     let bytes = encode_request(
         &batch,
         AckPolicy::ClickHouseConfirmed,
@@ -65,7 +66,7 @@ fn roundtrip_u64_uuid_hostname_and_all_kinds() {
 fn roundtrip_preserves_retained_budget_at_vector_and_string_growth_boundaries() {
     for count in [0, 1, 2, 3, 17, 33, 1000, 2300] {
         for full_labels in [false, true] {
-            let mut batch = batch();
+            let mut batch = batch().into_data();
             batch.source.application = "a".into();
             batch.source.instance = "i".into();
             batch.source.hostname = "h".into();
@@ -73,7 +74,7 @@ fn roundtrip_preserves_retained_budget_at_vector_and_string_growth_boundaries() 
             let labels = if full_labels {
                 metrics_summary_core::effective_labels(
                     &batch.source,
-                    &BTreeMap::from([
+                    &metrics_summary_core::Labels::from([
                         ("pod".into(), String::new()),
                         ("tag".into(), String::new()),
                         ("thread".into(), String::new()),
@@ -86,12 +87,12 @@ fn roundtrip_preserves_retained_budget_at_vector_and_string_growth_boundaries() 
                 )
                 .unwrap()
             } else {
-                BTreeMap::new()
+                Default::default()
             };
             batch.rows = (0..count)
                 .map(|index| Row {
                     metric_id: index + 1,
-                    name: format!("m{index}"),
+                    name: format!("m{index}").into(),
                     labels: labels.clone(),
                     unit: Some("秒".into()),
                     value: MetricValue::CounterDelta { delta_value: 1 },
@@ -99,6 +100,7 @@ fn roundtrip_preserves_retained_budget_at_vector_and_string_growth_boundaries() 
                 .collect::<Vec<_>>()
                 .into_boxed_slice()
                 .into_vec();
+            let batch = Batch::from(batch);
             // A legal sender exactly fills its retained-memory quota. This
             // must work both for sparse labels and normalized Recorder rows.
             let mut limits = ProtocolLimits::default();
@@ -120,9 +122,10 @@ fn roundtrip_preserves_retained_budget_at_vector_and_string_growth_boundaries() 
 #[test]
 fn counter_delta_roundtrip_preserves_zero_and_int64_maximum() {
     let limits = ProtocolLimits::default();
-    let mut batch = batch();
     for delta_value in [0, 1, i64::MAX as u64] {
+        let mut batch = batch().into_data();
         batch.rows[0].value = MetricValue::CounterDelta { delta_value };
+        let batch = Batch::from(batch);
         let encoded = encode_request(&batch, AckPolicy::Enqueued, &limits).unwrap();
         let (decoded, _) = decode_request(&encoded, &limits).unwrap();
         assert_eq!(decoded, batch);
@@ -133,7 +136,9 @@ fn counter_delta_roundtrip_preserves_zero_and_int64_maximum() {
     assert_eq!(row.value, Some(wire::Value::Counter(0)));
     assert_eq!(encode_with_limit(&row, usize::MAX).unwrap(), bytes);
     for delta_value in [i64::MAX as u64 + 1, u64::MAX] {
+        let mut batch = batch().into_data();
         batch.rows[0].value = MetricValue::CounterDelta { delta_value };
+        let batch = Batch::from(batch);
         assert!(encode_request(&batch, AckPolicy::Enqueued, &limits).is_err());
         let raw = encode_wire_request(&request(&batch, AckPolicy::Enqueued)).unwrap();
         assert!(decode_request(&raw, &limits).is_err());
@@ -142,7 +147,6 @@ fn counter_delta_roundtrip_preserves_zero_and_int64_maximum() {
 #[test]
 fn signed_gauges_preserve_all_integer_bits_and_zero_presence() {
     let limits = ProtocolLimits::default();
-    let mut batch = batch();
     for current_value in [
         i64::MIN,
         -9_007_199_254_740_993,
@@ -152,7 +156,9 @@ fn signed_gauges_preserve_all_integer_bits_and_zero_presence() {
         9_007_199_254_740_993,
         i64::MAX,
     ] {
+        let mut batch = batch().into_data();
         batch.rows[0].value = MetricValue::GaugeSnapshot { current_value };
+        let batch = Batch::from(batch);
         let bytes = encode_request(&batch, AckPolicy::Enqueued, &limits).unwrap();
         assert_eq!(decode_request(&bytes, &limits).unwrap().0, batch);
     }
@@ -165,7 +171,7 @@ fn signed_gauges_preserve_all_integer_bits_and_zero_presence() {
 #[test]
 fn histogram_requires_min_and_p95_and_enforces_float_count_precision() {
     let limits = ProtocolLimits::default();
-    let mut batch = batch();
+    let mut batch = batch().into_data();
     batch.rows[0].value = MetricValue::HistogramSummary {
         count: 2,
         sum: -3.0,
@@ -176,6 +182,7 @@ fn histogram_requires_min_and_p95_and_enforces_float_count_precision() {
         p99: -1.01,
         max: -1.0,
     };
+    let batch = Batch::from(batch);
     let original = request(&batch, AckPolicy::Enqueued);
     assert_eq!(
         decode_request(&encode_wire_request(&original).unwrap(), &limits)
@@ -201,11 +208,12 @@ fn histogram_requires_min_and_p95_and_enforces_float_count_precision() {
 }
 #[test]
 fn completion_timestamp_and_duration_preserve_full_ranges_and_zero_presence() {
-    let mut batch = batch();
     for timestamp in [i64::MAX, 0, -1, i64::MIN] {
         for duration_ns in [0, 1, u64::MAX] {
+            let mut batch = batch().into_data();
             batch.timestamp = timestamp;
             batch.duration_ns = duration_ns;
+            let batch = Batch::from(batch);
             let bytes =
                 encode_request(&batch, AckPolicy::Enqueued, &ProtocolLimits::default()).unwrap();
             let dto: wire::Request = rmp_serde::from_slice(&bytes).unwrap();
@@ -275,24 +283,29 @@ fn bounded_decode_preflights_rows_labels_and_encoded_size() {
 }
 #[test]
 fn arbitrary_labels_roundtrip_without_configuration_and_duplicate_identities_fail() {
-    let mut batch = batch();
-    batch.rows[0].labels.extend([
+    let mut batch = batch().into_data();
+    batch.rows[0].labels = [
+        ("pod".into(), "a".into()),
         ("route".into(), "/read".into()),
         ("http.method".into(), "GET".into()),
         ("区域".into(), "华东".into()),
         ("metricName".into(), "ordinary protocol label".into()),
-    ]);
+    ]
+    .into();
+    let batch = Batch::from(batch);
     let limits = ProtocolLimits::default();
     let bytes = encode_request(&batch, AckPolicy::Enqueued, &limits).unwrap();
     assert_eq!(decode_request(&bytes, &limits).unwrap().0, batch);
     assert!(!batch.rows[0].labels.contains_key("host"));
     assert!(!batch.rows[0].labels.contains_key("instance"));
-    let mut duplicate = batch.clone();
+    let mut duplicate = batch.clone().into_data();
     let mut row = duplicate.rows[0].clone();
     row.metric_id = 3;
-    row.labels
-        .insert("host".into(), duplicate.source.hostname.clone());
+    row.labels = row
+        .labels
+        .with("host".into(), duplicate.source.hostname.clone());
     duplicate.rows.push(row);
+    let duplicate = Batch::from(duplicate);
     // Bypass encode validation to exercise the untrusted decoder path.
     assert!(decode_request(
         &encode_wire_request(&request(&duplicate, AckPolicy::Enqueued)).unwrap(),
@@ -308,8 +321,9 @@ fn invalid_label_keys_and_sizes_fail_at_both_protocol_boundaries() {
         "line\nbreak".into(),
         "x".repeat(limits.validation.max_label_key_bytes + 1),
     ] {
-        let mut batch = batch();
-        batch.rows[0].labels.insert(key, "value".into());
+        let mut batch = batch().into_data();
+        batch.rows[0].labels = batch.rows[0].labels.with(key, "value".into());
+        let batch = Batch::from(batch);
         assert!(encode_request(&batch, AckPolicy::Enqueued, &limits).is_err());
         let raw = encode_wire_request(&request(&batch, AckPolicy::Enqueued)).unwrap();
         assert!(decode_request(&raw, &limits).is_err());

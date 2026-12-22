@@ -352,7 +352,9 @@ Row
 
 当前 `Batch.id` 使用 `BatchId { source_session_id: UUID v4, sequence: u64 }`，序号从 1 开始。内部 `timestamp` 为有符号 Unix 纳秒，`duration_ns` 为无符号纳秒跨度，内存与网络保持整数精度。内存读取者可用 `delta_value * 1e9 / duration_ns` 计算 Counter 速率，零跨度输出空值或跳过。ClickHouse 仅保存截断到秒的 `TIMESTAMP DateTime`，不保存 duration_ns；数据库只能按固定时间桶计算近似速率。缺批次意味着该窗口缺失，后续 delta 不能补回丢失的增量。两字段在重试时保持原值。`Builder::for_service` 自动读取 hostname；失败返回构造错误，不静默使用空值。`Builder::new(Source)` 支持显式覆盖，source 在 recorder 生命周期内固定。
 
-批次构造完成后不再修改，以 `Arc<Batch>` 交接，避免内存后端为了保留 snapshot 再深拷贝全部行。writer 和 sink 暂时持有的引用计入相应内存预算。
+采集线程将 `BatchData` 转为只读 `Batch`，在各阶段和重试间传递同一个 `Arc<Batch>`。首次校验通过后，批次缓存校验限制和保留字节数。限制完全相同时复用校验结果，限制变化时重新检查全部内容。缓存不参与序列化，每次解码都重新校验。队列按入队时的字节数计费，写出和重试期间继续占用额度，完成后按原值扣减。
+
+序列名和有序标签数组由同一序列的各轮快照共享，每个批次仍按完整大小计费。`unit` 取本轮采集时的值，后续补充单位不会影响已有快照。
 
 建议 Sink 合同：
 

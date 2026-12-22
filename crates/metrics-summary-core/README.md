@@ -5,6 +5,16 @@ Transport-independent metric batches, bounded validation and synchronous sink co
 Part of the metrics-exporter-summary workspace. Every batch includes a nonempty
 hostname, application, instance and a stable source session identity.
 
+Create an immutable `Batch` with `Batch::from(BatchData { ... })`. Share it
+between stages and retries as an `Arc<Batch>`. The first successful validation
+caches the limits and retained byte count. A different set of limits triggers
+full validation. Serialization excludes this cache. Decoded payloads and
+batches rebuilt from `Batch::into_data()` must pass validation independently.
+
+Rows share immutable names and sorted `Labels` across collection rounds.
+Each batch charges the full size of these references to its own budget.
+A unit declared later applies to subsequent snapshots only.
+
 `CounterDelta { delta_value }` contains only increments from the current collection
 interval, in the range `0..=i64::MAX`. `GaugeSnapshot.current_value` is an exact
 `i64` current-value snapshot. Histogram summaries contain only that interval's
