@@ -81,7 +81,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fmt,
     mem::size_of,
     sync::{Arc, OnceLock},
@@ -349,11 +349,14 @@ impl BatchData {
             ));
         }
         self.source.validate(limits)?;
-        let mut ids = std::collections::HashSet::with_capacity(self.rows.len());
-        let mut identities = std::collections::HashSet::with_capacity(self.rows.len());
+        // Sampler rows are already sorted by ID, possibly with gaps. Fall back
+        // to the set for other orders and report errors in the original row order.
+        let increasing = self.rows.is_sorted_by(|a, b| a.metric_id < b.metric_id);
+        let mut ids = (!increasing).then(|| HashSet::with_capacity(self.rows.len()));
+        let mut identities = HashSet::with_capacity(self.rows.len());
         for row in &self.rows {
             row.validate(limits)?;
-            if !ids.insert(row.metric_id) {
+            if ids.as_mut().is_some_and(|ids| !ids.insert(row.metric_id)) {
                 return Err(ValidationError::new(
                     "rows.metric_id",
                     "duplicate metric ID",

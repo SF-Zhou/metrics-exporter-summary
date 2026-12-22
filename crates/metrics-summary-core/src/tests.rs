@@ -457,6 +457,32 @@ fn validation_limits_are_resource_limits_with_no_label_schema() {
 }
 
 #[test]
+fn metric_ids_can_be_sparse_or_unordered_but_must_be_unique() {
+    let limits = ValidationLimits::default();
+    let mut data = batch();
+    let template = data.rows[0].clone();
+    data.rows = [1, 7, u64::MAX]
+        .map(|id| Row {
+            metric_id: id,
+            name: format!("latency.{id}").into(),
+            ..template.clone()
+        })
+        .into();
+    data.validate(&limits).unwrap();
+    data.rows.swap(1, 2);
+    data.validate(&limits).unwrap();
+
+    for ids in [[1, 7, 7], [7, 1, 7]] {
+        for (row, id) in data.rows.iter_mut().zip(ids) {
+            row.metric_id = id;
+        }
+        assert_eq!(data.validate(&limits).unwrap_err().field, "rows.metric_id");
+    }
+    data.rows[2].name = "".into();
+    assert_eq!(data.validate(&limits).unwrap_err().field, "row.name");
+}
+
+#[test]
 fn semantic_duplicates_use_storage_family_name_and_effective_labels_instead_of_metric_id() {
     let mut value = batch();
     let limits = ValidationLimits::default();
