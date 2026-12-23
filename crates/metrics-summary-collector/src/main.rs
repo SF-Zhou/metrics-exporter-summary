@@ -85,6 +85,8 @@ struct DatabaseConfig {
     password: Option<String>,
     ca_file: Option<PathBuf>,
     async_insert: bool,
+    async_insert_busy_timeout_ms: Option<u32>,
+    wait_for_async_insert_timeout: Option<u32>,
     connect_timeout_ms: u64,
 }
 impl Default for DatabaseConfig {
@@ -96,6 +98,8 @@ impl Default for DatabaseConfig {
             password: None,
             ca_file: None,
             async_insert: false,
+            async_insert_busy_timeout_ms: None,
+            wait_for_async_insert_timeout: None,
             connect_timeout_ms: 2000,
         }
     }
@@ -195,6 +199,8 @@ impl FileConfig {
             connect_timeout: Duration::from_millis(self.clickhouse.connect_timeout_ms),
             request_timeout: Duration::from_millis(self.collector.db_write_timeout_ms),
             async_insert: self.clickhouse.async_insert,
+            async_insert_busy_timeout_ms: self.clickhouse.async_insert_busy_timeout_ms,
+            wait_for_async_insert_timeout: self.clickhouse.wait_for_async_insert_timeout,
             max_group_batches: self.collector.group_max_batches,
             max_group_bytes: self.collector.group_max_bytes,
             max_group_rows: self.collector.group_max_rows,

@@ -101,6 +101,38 @@ The receiver reserves capacity for the entire batch before ACK and retains that 
 
 Label keys are an end-to-end application/storage convention, with no allowlist or `extra_labels` setting. `host` defaults from `Source.hostname`, and `instance` from `Source.instance`; explicit row labels override either. All other labels are preserved as supplied. Size, count and content validation still apply. Provision compatible string columns in the tables that receive each label and update dashboard grouping to include those dimensions. The CLI passes its resource validation limits to storage and the library rejects mismatched limits. Storage field collisions fail local encoding preflight; actual column existence and types are checked by the writer, so an Enqueued ACK does not promise that an application's column exists. Omitted columns, including distribution `method` and counter `type` unless supplied explicitly, use database defaults.
 
+### ClickHouse async insert timeouts
+
+Build from this checkout before adding the timeout keys. The following example
+sets an 80 ms buffer timeout and allows ClickHouse up to two seconds to confirm
+each asynchronous INSERT.
+
+```toml
+[clickhouse]
+async_insert = true
+async_insert_busy_timeout_ms = 80
+wait_for_async_insert_timeout = 2
+```
+
+Both settings are optional positive integers. Omit either to inherit the
+server setting. The collector sends them only on asynchronous INSERTs and
+always requests confirmation with `wait_for_async_insert=1`.
+
+- `async_insert_busy_timeout_ms` controls server-side buffering in **milliseconds**.
+  [Adaptive flushing](https://clickhouse.com/blog/clickhouse-release-24-02)
+  can flush sooner. [ClickHouse 22.8.4.7](https://github.com/ClickHouse/ClickHouse/blob/v22.8.4.7-lts/programs/server/Server.cpp#L1292)
+  reads this timeout when the server initializes the queue. Set it in the
+  server's default profile on that version. Per-request overrides have no effect.
+- `wait_for_async_insert_timeout` limits the server's confirmation wait in
+  **seconds**. A timeout can be followed by a successful flush. Retrying
+  the batch can then duplicate rows.
+
+The collector groups batches locally for up to `[collector].group_max_delay_ms`
+before they become eligible for writing. The separate `[collector].db_write_timeout_ms`
+budget covers a business write attempt, including both sequential table INSERTs.
+Allow time for both flushes and the HTTP round trips. Self-metrics have their
+own one-second budget for both tables.
+
 ### Size the collector
 
 Build from this checkout to configure `network_threads`. The rc.2 binary
@@ -177,7 +209,7 @@ The only labels are `host` and `instance`. Set a distinct `instance` for each co
 same host (default `"collector"`). Reserve the `collector.` prefix for these metrics.
 
 A dedicated recorder and ClickHouse sink use the same connection settings,
-tables and `[clickhouse].async_insert` setting as business writes. With
+tables and [async insert settings](#clickhouse-async-insert-timeouts) as business writes. With
 `async_insert = true`, the self-monitoring worker waits for ClickHouse to
 confirm each insert. Allow for server-side buffering of both tables within
 the one-second export budget.

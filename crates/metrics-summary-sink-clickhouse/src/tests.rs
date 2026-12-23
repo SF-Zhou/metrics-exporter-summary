@@ -305,6 +305,62 @@ fn json_rows(request: &Request) -> Vec<serde_json::Value> {
 }
 
 #[test]
+fn async_timeouts_are_independent_and_only_sent_on_async_inserts() {
+    for (enabled, busy_ms, wait_seconds) in [
+        (true, None, None),
+        (true, Some(80), None),
+        (true, None, Some(2)),
+        (true, Some(80), Some(2)),
+        (false, Some(80), Some(2)),
+    ] {
+        let (endpoint, rx, server) = mock(vec![
+            Reply::error(200, &schema(&[])),
+            Reply::success(),
+            Reply::success(),
+        ]);
+        let mut writer = ClickHouseBatchWriter::new(ClickHouseConfig {
+            endpoint,
+            async_insert: enabled,
+            async_insert_busy_timeout_ms: busy_ms,
+            wait_for_async_insert_timeout: wait_seconds,
+            ..Default::default()
+        })
+        .unwrap();
+        writer.write_group(&[batch()], deadline()).unwrap();
+        server.join().unwrap();
+        let requests: Vec<_> = rx.try_iter().collect();
+        assert_eq!(requests.len(), 3);
+        for (index, request) in requests.iter().enumerate() {
+            let apply = enabled && index != 0; // The first request reads system.columns.
+            for (key, value) in [
+                ("async_insert_busy_timeout_ms", busy_ms),
+                ("wait_for_async_insert_timeout", wait_seconds),
+            ] {
+                assert_eq!(
+                    request.query.get(key).cloned(),
+                    value.filter(|_| apply).map(|n| n.to_string()),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn async_confirmation_timeout_does_not_rule_out_a_late_commit() {
+    let (endpoint, _, server) = mock(vec![Reply::error(
+        408,
+        "Code: 159. Wait for async insert timeout",
+    )]);
+    let mut writer = writer(endpoint);
+    writer.config.async_insert = true;
+    writer.config.wait_for_async_insert_timeout = Some(1);
+    let error = writer.write_group(&[batch()], deadline()).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Timeout);
+    assert_eq!(error.outcome, CommitOutcome::Unknown);
+    server.join().unwrap();
+}
+
+#[test]
 fn writes_counter_and_gauge_together_and_full_distribution() {
     let (endpoint, rx, server) = mock(vec![Reply::success(), Reply::success()]);
     let mut writer = writer(endpoint);

@@ -59,4 +59,7 @@ database = "metrics_summary"
 # password = "<clickhouse-password>"
 # Applies to business batches and collector self-metrics.
 async_insert = false
+# Optional positive integers for async inserts. Omit to keep server settings.
+# async_insert_busy_timeout_ms = 80  # Buffer flush timeout in milliseconds
+# wait_for_async_insert_timeout = 2  # Confirmation timeout in seconds per INSERT
 connect_timeout_ms = 2000
