@@ -139,7 +139,7 @@ Pass the sink to `Builder::build`. The same instrumentation works with all three
 | --- | --- | --- |
 | [`MemorySink`](https://docs.rs/metrics-summary-sink-memory) | The snapshot is available in a bounded in-process history. | [Read individual batches](crates/metrics-exporter-summary/examples/memory.rs) |
 | [`ClickHouseSink`](https://docs.rs/metrics-summary-sink-clickhouse) | ClickHouse has confirmed all inserts (default) or [accepted them into its async buffer](deploy/collector/README.md#clickhouse-async-inserts) when waiting is disabled. | [Write directly](crates/metrics-summary-sink-clickhouse/examples/direct.rs) |
-| [`RemoteSink`](https://docs.rs/metrics-summary-sink-remote) | The collector has accepted the batch in memory (`Enqueued`, default) or confirmed all inserts (`ClickHouseConfirmed`). | [Send to a collector](crates/metrics-summary-sink-remote/examples/remote.rs) |
+| [`RemoteSink`](https://docs.rs/metrics-summary-sink-remote) | The collector has accepted the batch in memory (`Enqueued`, default) or confirmed all inserts (`ClickHouseConfirmed`). | [Send to a collector](crates/metrics-summary-sink-remote/examples/remote.rs), [demo service](crates/metrics-summary-sink-remote/examples/collector_demo.rs) |
 
 Stop producers before calling `control.shutdown_default()`. It collects the final
 window and waits for delivery. Both shutdown and flush block, so run them off
