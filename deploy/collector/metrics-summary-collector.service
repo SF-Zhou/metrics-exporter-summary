@@ -24,7 +24,7 @@ ProtectKernelModules=yes
 ProtectControlGroups=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 LockPersonality=yes
-LimitNOFILE=4096
+LimitNOFILE=65536
 TasksMax=256
 
 [Install]

@@ -8,6 +8,18 @@ All seven crates in this workspace share a release version.
 
 - The collector binary now uses TiKV jemalloc on non-MSVC targets.
   Applications embedding the collector library keep their own allocator.
+- The collector binary accepts a top-level `network_threads` setting.
+  The defaults follow the available CPU count, capped at 16 for
+  `network_threads` and 8 for `write_concurrency`. Both can be set independently.
+- Collector defaults now allow 8,192 connections, 256 concurrent requests,
+  8,192 pending batches within 2 GiB, 256 batches per write group and 262,144
+  deduplication entries. Review memory and open-file limits when upgrading.
+
+### Fixed
+
+- Collector self-metrics now honor `[clickhouse].async_insert`. This restores
+  self-monitoring histograms on ClickHouse 22.8.4.7 when asynchronous inserts
+  are enabled.
 
 ## 0.1.0-rc.2
 

@@ -3,7 +3,10 @@
 # HTTP and framed TCP share one port. Set this address explicitly.
 # Bind a private IP or 127.0.0.1 instead when appropriate for your deployment.
 listen = "0.0.0.0:9091"
-write_concurrency = 2
+# Defaults follow available CPUs, capped at 16 network threads and 8 writers.
+# Override each independently (1–64).
+# network_threads = 16
+# write_concurrency = 8
 shutdown_timeout_ms = 30000
 
 # Send collector.* metrics directly to the same ClickHouse database.
@@ -16,12 +19,12 @@ interval_ms = 1000
 instance = "collector"
 
 [collector]
-max_connections = 256
-max_requests = 128
+max_connections = 8192
+max_requests = 256
 max_encoded_bytes = 8388608
-max_pending_batches = 1024
-max_pending_bytes = 134217728
-group_max_batches = 64
+max_pending_batches = 8192
+max_pending_bytes = 2147483648
+group_max_batches = 256
 group_max_rows = 100000
 group_max_bytes = 33554432
 group_max_encoded_bytes = 67108864
@@ -31,7 +34,8 @@ db_write_timeout_ms = 10000
 retry_deadline_ms = 60000
 retry_max_attempts = 5
 retry_backoff_ms = 100
-dedup_capacity = 4096
+# Capacity includes pending batches. Completed entries may be evicted before the TTL.
+dedup_capacity = 262144
 dedup_ttl_ms = 300000
 allow_enqueued = true
 allow_confirmed = true
@@ -49,5 +53,6 @@ max_labels = 32
 endpoint = "http://127.0.0.1:8123"
 database = "metrics_summary"
 # username = "metrics_writer"
+# Applies to business batches and collector self-metrics.
 async_insert = false
 connect_timeout_ms = 2000

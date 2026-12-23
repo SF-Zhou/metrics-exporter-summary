@@ -32,6 +32,8 @@ struct Args {
 #[serde(deny_unknown_fields)]
 struct FileConfig {
     listen: SocketAddr,
+    #[serde(default = "default_network_threads")]
+    network_threads: usize,
     #[serde(default = "default_write_concurrency")]
     write_concurrency: usize,
     #[serde(default = "default_shutdown_timeout_ms")]
@@ -43,8 +45,14 @@ struct FileConfig {
     #[serde(default)]
     self_metrics: SelfMetricsConfig,
 }
+fn available_cpus() -> usize {
+    std::thread::available_parallelism().map_or(2, usize::from)
+}
+fn default_network_threads() -> usize {
+    available_cpus().min(16)
+}
 fn default_write_concurrency() -> usize {
-    1
+    available_cpus().min(8)
 }
 fn default_shutdown_timeout_ms() -> u64 {
     30_000
@@ -91,6 +99,9 @@ impl Default for DatabaseConfig {
 impl FileConfig {
     fn validate(&self) -> Result<(), Box<dyn std::error::Error>> {
         self.collector.validate()?;
+        if !(1..=64).contains(&self.network_threads) {
+            return Err("network_threads must be in 1..=64".into());
+        }
         if self.self_metrics.enabled {
             if !cfg!(feature = "self-metrics") {
                 return Err("rebuild with feature self-metrics to enable self-monitoring".into());
@@ -146,8 +157,7 @@ async fn signal() {
         let _ = tokio::signal::ctrl_c().await;
     }
 }
-#[tokio::main(worker_threads = 2)]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
@@ -162,10 +172,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("configuration valid");
         return Ok(());
     }
-    let token = std::env::var("METRICS_COLLECTOR_TOKEN").ok();
-    if token.is_none() {
-        return Err("METRICS_COLLECTOR_TOKEN is required by the service binary".into());
-    }
+    let token = std::env::var("METRICS_COLLECTOR_TOKEN")
+        .map_err(|_| "METRICS_COLLECTOR_TOKEN is required by the service binary")?;
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(config.network_threads)
+        .enable_all()
+        .build()?
+        .block_on(run(config, database, token))
+}
+
+async fn run(
+    config: FileConfig,
+    database: ClickHouseConfig,
+    token: String,
+) -> Result<(), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind(config.listen).await?;
     let writers = (0..config.write_concurrency)
         .map(|_| {
@@ -173,7 +193,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .map(|writer| Box::new(writer) as Box<dyn GroupWriter>)
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let collector = Collector::new(config.collector.clone(), token, writers)?;
+    let collector = Collector::new(config.collector, Some(token), writers)?;
     let self_metrics_enabled = config.self_metrics.enabled;
     #[cfg(feature = "self-metrics")]
     let reporter = if self_metrics_enabled {
@@ -188,6 +208,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (stop, stopped) = oneshot::channel();
     tracing::info!(
         listen = %listener.local_addr()?,
+        network_threads = config.network_threads,
+        write_concurrency = config.write_concurrency,
         self_metrics = self_metrics_enabled,
         "collector listening"
     );
@@ -233,6 +255,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_counts_default_to_bounded_parallelism_and_can_be_set_independently() {
+        let defaults: FileConfig = toml::from_str("listen = '127.0.0.1:9091'").unwrap();
+        let cpus = available_cpus();
+        assert_eq!(defaults.network_threads, cpus.min(16));
+        assert_eq!(defaults.write_concurrency, cpus.min(8));
+
+        let custom: FileConfig =
+            toml::from_str("listen = '127.0.0.1:9091'\nnetwork_threads = 3\nwrite_concurrency = 5")
+                .unwrap();
+        custom.validate().unwrap();
+        assert_eq!((custom.network_threads, custom.write_concurrency), (3, 5));
+    }
+
+    #[test]
+    fn deployment_template_matches_collector_limits() {
+        let template = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../deploy/collector/collector.toml");
+        // Published crates do not include the workspace deployment directory.
+        if template.is_file() {
+            let config: FileConfig =
+                toml::from_str(&std::fs::read_to_string(template).unwrap()).unwrap();
+            config.validate().unwrap();
+            assert_eq!(
+                serde_json::to_value(config.collector).unwrap(),
+                serde_json::to_value(CollectorConfig::default()).unwrap()
+            );
+        }
+    }
 
     #[test]
     fn self_metrics_require_explicit_opt_in() {

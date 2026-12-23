@@ -13,6 +13,22 @@ use tokio::sync::oneshot;
 
 const TIMEOUT: Duration = Duration::from_secs(1);
 
+fn sink_config(database: ClickHouseConfig) -> ClickHouseConfig {
+    // Share the destination and insert mode. Self-metrics have their own batch limits.
+    ClickHouseConfig {
+        endpoint: database.endpoint,
+        database: database.database,
+        username: database.username,
+        password: database.password,
+        tls_ca_pem: database.tls_ca_pem,
+        tables: database.tables,
+        async_insert: database.async_insert,
+        connect_timeout: database.connect_timeout.min(TIMEOUT),
+        request_timeout: database.request_timeout.min(TIMEOUT),
+        ..Default::default()
+    }
+}
+
 pub(super) struct Reporter {
     stop: mpsc::Sender<Instant>,
     finished: oneshot::Receiver<()>,
@@ -24,21 +40,7 @@ impl Reporter {
         config: SelfMetricsConfig,
         database: ClickHouseConfig,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        // Share connection settings, not the business queue or its admission limits.
-        let sink = ClickHouseSink::new(ClickHouseConfig {
-            endpoint: database.endpoint,
-            database: database.database,
-            username: database.username,
-            password: database.password,
-            tls_ca_pem: database.tls_ca_pem,
-            tables: database.tables,
-            // The recorder already batches each window. Waiting for another
-            // server-side batch per table could exhaust the export deadline.
-            async_insert: false,
-            connect_timeout: database.connect_timeout.min(TIMEOUT),
-            request_timeout: database.request_timeout.min(TIMEOUT),
-            ..Default::default()
-        })?;
+        let sink = ClickHouseSink::new(sink_config(database))?;
         let (recorder, control) = Builder::for_service(env!("CARGO_PKG_NAME"), config.instance)?
             .config(Config {
                 collect_interval: None,
@@ -104,6 +106,22 @@ fn run(collector: &Collector, control: Control, stop: mpsc::Receiver<Instant>, i
         healthy = success;
         if final_deadline.is_some() {
             return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn self_metrics_follow_the_configured_insert_mode() {
+        for async_insert in [false, true] {
+            let config = sink_config(ClickHouseConfig {
+                async_insert,
+                ..Default::default()
+            });
+            assert_eq!(config.async_insert, async_insert);
         }
     }
 }
