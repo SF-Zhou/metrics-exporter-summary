@@ -6,8 +6,9 @@ use metrics_summary_collector::{Collector, CollectorConfig, GroupWriter};
 use metrics_summary_sink_clickhouse::{ClickHouseBatchWriter, ClickHouseConfig};
 use serde::Deserialize;
 use std::{
+    env::{self, VarError},
     net::SocketAddr,
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 use tokio::{net::TcpListener, sync::oneshot};
@@ -32,6 +33,7 @@ struct Args {
 #[serde(deny_unknown_fields)]
 struct FileConfig {
     listen: SocketAddr,
+    bearer_token: Option<String>,
     #[serde(default = "default_network_threads")]
     network_threads: usize,
     #[serde(default = "default_write_concurrency")]
@@ -80,6 +82,7 @@ struct DatabaseConfig {
     endpoint: String,
     database: String,
     username: Option<String>,
+    password: Option<String>,
     ca_file: Option<PathBuf>,
     async_insert: bool,
     connect_timeout_ms: u64,
@@ -90,15 +93,72 @@ impl Default for DatabaseConfig {
             endpoint: "http://127.0.0.1:8123".into(),
             database: "metrics_summary".into(),
             username: None,
+            password: None,
             ca_file: None,
             async_insert: false,
             connect_timeout_ms: 2000,
         }
     }
 }
+
+fn apply_credential_override(
+    variable: &str,
+    key: &str,
+    value: &mut Option<String>,
+) -> Result<(), String> {
+    let credential = match env::var(variable) {
+        Ok(credential) => credential,
+        Err(VarError::NotPresent) => return Ok(()),
+        Err(VarError::NotUnicode(_)) => return Err(format!("{variable} must be valid UTF-8")),
+    };
+    if value.is_some() {
+        tracing::warn!(
+            variable,
+            key,
+            "environment variable overrides TOML credential"
+        );
+    } else {
+        tracing::info!(variable, key, "using credential from environment");
+    }
+    *value = Some(credential);
+    Ok(())
+}
+
 impl FileConfig {
+    fn load(path: &Path) -> Result<Self, Box<dyn std::error::Error>> {
+        let input = std::fs::read_to_string(path)?;
+        let mut config: Self = toml::from_str(&input).map_err(|error| {
+            // TOML errors can include the entire file or quote rejected values.
+            let message = error.message();
+            let reason = if message.starts_with("unknown field `")
+                || message.starts_with("missing field `")
+            {
+                message
+            } else {
+                "invalid syntax or field type"
+            };
+            let offset = error.span().map_or(0, |span| span.start);
+            let line = input.bytes().take(offset).filter(|&c| c == b'\n').count() + 1;
+            format!("invalid TOML configuration at line {line}: {reason}")
+        })?;
+        apply_credential_override(
+            "METRICS_COLLECTOR_TOKEN",
+            "bearer_token",
+            &mut config.bearer_token,
+        )?;
+        apply_credential_override(
+            "CLICKHOUSE_PASSWORD",
+            "clickhouse.password",
+            &mut config.clickhouse.password,
+        )?;
+        Ok(config)
+    }
+
     fn validate(&self) -> Result<(), Box<dyn std::error::Error>> {
         self.collector.validate()?;
+        if let Some(token) = &self.bearer_token {
+            Collector::validate_bearer_token(token)?;
+        }
         if !(1..=64).contains(&self.network_threads) {
             return Err("network_threads must be in 1..=64".into());
         }
@@ -125,7 +185,7 @@ impl FileConfig {
             endpoint: self.clickhouse.endpoint.clone(),
             database: self.clickhouse.database.clone(),
             username: self.clickhouse.username.clone(),
-            password: std::env::var("CLICKHOUSE_PASSWORD").ok(),
+            password: self.clickhouse.password.clone(),
             tls_ca_pem: self
                 .clickhouse
                 .ca_file
@@ -164,7 +224,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
     let args = Args::parse();
-    let config: FileConfig = toml::from_str(&std::fs::read_to_string(args.config)?)?;
+    let mut config = FileConfig::load(&args.config)?;
     config.validate()?;
     let database = config.database()?;
     database.validate()?;
@@ -172,8 +232,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("configuration valid");
         return Ok(());
     }
-    let token = std::env::var("METRICS_COLLECTOR_TOKEN")
-        .map_err(|_| "METRICS_COLLECTOR_TOKEN is required by the service binary")?;
+    let token = config.bearer_token.take().ok_or(
+        "set bearer_token in the configuration or METRICS_COLLECTOR_TOKEN in the environment",
+    )?;
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(config.network_threads)
         .enable_all()

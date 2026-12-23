@@ -1,7 +1,4 @@
-use std::{
-    path::PathBuf,
-    process::{Command, Output},
-};
+use std::{path::PathBuf, process::Command};
 use uuid::Uuid;
 #[cfg(unix)]
 #[path = "support/collector_process.rs"]
@@ -32,29 +29,119 @@ impl Drop for ConfigFile {
     }
 }
 
-fn check_config(config: &str, expected_error: Option<&str>) {
-    let file = ConfigFile::new(config);
-    let Output {
-        status,
-        stdout,
-        stderr,
-    } = file.command().arg("--check-config").output().unwrap();
-    let stderr = String::from_utf8(stderr).unwrap();
-    if let Some(expected) = expected_error {
-        assert!(
-            !status.success(),
-            "unsupported configuration was accepted: {config}"
-        );
-        assert!(stderr.contains(expected), "unexpected error: {stderr}");
-    } else {
-        assert!(
-            status.success(),
-            "configuration rejected ({config}): {stderr}"
-        );
-        assert!(String::from_utf8(stdout)
-            .unwrap()
-            .contains("configuration valid"));
+fn run_check(command: &mut Command, success: bool) -> String {
+    let output = command
+        .env("RUST_LOG", "info")
+        .arg("--check-config")
+        .output()
+        .unwrap();
+    let log = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
+    assert_eq!(output.status.success(), success, "{log}");
+    if success {
+        assert!(log.contains("configuration valid"), "{log}");
     }
+    log
+}
+
+fn check_config(config: &str, expected_error: Option<&str>) {
+    let log = run_check(
+        &mut ConfigFile::new(config).command(),
+        expected_error.is_none(),
+    );
+    if let Some(expected) = expected_error {
+        assert!(log.contains(expected), "unexpected error: {log}");
+    }
+}
+
+#[test]
+fn toml_credentials_are_validated_and_overridden_independently() {
+    let file = ConfigFile::new(
+        r#"
+        listen = "127.0.0.1:9091"
+        bearer_token = "file-token"
+        [clickhouse]
+        username = "writer"
+        password = "file-password"
+    "#,
+    );
+    let log = run_check(&mut file.command(), true);
+    assert!(!log.contains("file-token") && !log.contains("file-password"));
+    let log = run_check(file.command().env("METRICS_COLLECTOR_TOKEN", ""), false);
+    assert!(log.contains("invalid bearer token"));
+    assert!(!log.contains("CLICKHOUSE_PASSWORD"));
+    let log = run_check(
+        file.command().env("CLICKHOUSE_PASSWORD", "bad\npassword"),
+        false,
+    );
+    assert!(log.contains("invalid HTTP credentials"));
+    assert!(!log.contains("METRICS_COLLECTOR_TOKEN"));
+    check_config(
+        "listen = '127.0.0.1:9091'\n[clickhouse]\npassword = 'file-password'",
+        Some("password requires username"),
+    );
+}
+
+#[test]
+fn overrides_are_logged_without_exposing_either_credential_source() {
+    let file = ConfigFile::new(
+        r#"
+        listen = "127.0.0.1:9091"
+        bearer_token = "invalid file-token"
+        [clickhouse]
+        username = "writer"
+        password = "file-password\n"
+    "#,
+    );
+    let log = run_check(
+        file.command()
+            .env("METRICS_COLLECTOR_TOKEN", "env-token")
+            .env("CLICKHOUSE_PASSWORD", "env-password"),
+        true,
+    );
+    for key in [
+        "METRICS_COLLECTOR_TOKEN",
+        "bearer_token",
+        "CLICKHOUSE_PASSWORD",
+        "clickhouse.password",
+    ] {
+        assert!(log.contains(key), "{log}");
+    }
+    assert_eq!(log.matches("overrides TOML credential").count(), 2);
+    for secret in ["file-token", "file-password", "env-token", "env-password"] {
+        assert!(!log.contains(secret));
+    }
+}
+
+#[test]
+fn toml_errors_do_not_echo_credentials() {
+    for invalid in [
+        "unknown = 1",
+        "password = 'unterminated",
+        "async_insert = 'wrong-type'",
+    ] {
+        let config = format!(
+            "listen = '127.0.0.1:9091'\nbearer_token = 'file-token'\n[clickhouse]\n{invalid}"
+        );
+        let log = run_check(&mut ConfigFile::new(&config).command(), false);
+        assert!(log.contains("line 4"), "{log}");
+        for secret in ["file-token", "unterminated", "wrong-type"] {
+            assert!(!log.contains(secret));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn non_unicode_environment_credentials_do_not_fall_back_to_toml() {
+    use std::os::unix::ffi::OsStrExt;
+    let file = ConfigFile::new("listen = '127.0.0.1:9091'\nbearer_token = 'file-token'");
+    let invalid = std::ffi::OsStr::from_bytes(b"env-secret\xff");
+    let log = run_check(
+        file.command().env("METRICS_COLLECTOR_TOKEN", invalid),
+        false,
+    );
+    assert!(log.contains("METRICS_COLLECTOR_TOKEN must be valid UTF-8"));
+    assert!(!log.contains("env-secret"));
 }
 
 #[test]
@@ -143,8 +230,8 @@ fn configured_port_serves_native_tcp_and_http() {
         .unwrap()
         .local_addr()
         .unwrap();
-    let config = format!("listen = \"{address}\"\nnetwork_threads = 1");
-    let mut process = Process::launch(&config, None);
+    let config = format!("listen = '{address}'\nnetwork_threads = 1\nbearer_token = '{TOKEN}'");
+    let mut process = Process::launch(&config, None, None);
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut handshake = metrics_summary_protocol::TCP_MAGIC.to_vec();
     handshake.extend_from_slice(&(TOKEN.len() as u16).to_be_bytes());

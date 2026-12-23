@@ -19,6 +19,7 @@ fn launch(address: std::net::SocketAddr) -> Process {
             endpoint = "http://127.0.0.1:1"
         "#
         ),
+        Some(TOKEN),
         None,
     )
 }
@@ -139,6 +140,7 @@ async fn stalled_self_metrics_sink_allows_admission_and_clean_shutdown() {
             endpoint = "http://{endpoint}"
         "#
         ),
+        Some(TOKEN),
         None,
     );
     // Stall the monitoring insert. An empty client batch needs admission

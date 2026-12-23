@@ -7,9 +7,9 @@ Wants=network-online.target
 Type=simple
 DynamicUser=yes
 ExecStart=/usr/local/bin/metrics-summary-collector --config /etc/metrics-summary/collector.toml
-# Install this root-owned file with mode 0600; it defines METRICS_COLLECTOR_TOKEN
-# and optionally CLICKHOUSE_PASSWORD. Do not put secrets in command-line flags.
-EnvironmentFile=/etc/metrics-summary/collector.env
+# Optional root-owned file (mode 0600). METRICS_COLLECTOR_TOKEN and
+# CLICKHOUSE_PASSWORD take precedence over the corresponding TOML settings.
+EnvironmentFile=-/etc/metrics-summary/collector.env
 Restart=on-failure
 RestartSec=5
 # Must exceed collector.shutdown_timeout_ms plus service-manager overhead.

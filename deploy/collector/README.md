@@ -59,9 +59,26 @@ authentication and validation rules are unchanged.
 
 ## Start and stop the service
 
-Apply the [ClickHouse schema](../clickhouse/README.md) first. Set
-`METRICS_COLLECTOR_TOKEN` and optionally `CLICKHOUSE_PASSWORD` through the
-service manager, then start `metrics-summary-collector --config /etc/metrics-summary/collector.toml`.
+Apply the [ClickHouse schema](../clickhouse/README.md) first. Supply the
+ingestion token and any required database password through the service manager
+or a private TOML file. The rc.2 binary only accepts the environment variables.
+Build from this checkout before adding either TOML key.
+
+| Credential | TOML setting | Environment variable |
+| --- | --- | --- |
+| HTTP and TCP ingestion and HTTP diagnostics | Top-level `bearer_token` | `METRICS_COLLECTOR_TOKEN` |
+| ClickHouse writes and self-metrics | `password` under `[clickhouse]` | `CLICKHOUSE_PASSWORD` |
+
+Each environment variable takes precedence independently, even when empty.
+The collector logs which variable it uses and warns when it overrides a file
+setting. The messages omit credential values. The token must contain 1–4096
+visible ASCII characters without spaces. A password requires `clickhouse.username`.
+`--check-config` validates the effective credentials but allows an absent token
+so you can check a template before supplying secrets. Startup requires a token.
+Keep files containing credentials out of version control and restrict read
+access to the service and its administrators.
+
+Start `metrics-summary-collector --config /etc/metrics-summary/collector.toml`.
 SIGINT or SIGTERM stops admission and drains accepted batches within
 `shutdown_timeout_ms`. A nonzero exit and structured shutdown report indicate
 dropped or still unconfirmed batches.
@@ -78,7 +95,7 @@ Counter messages carry interval increments, including zero for idle registered c
 
 Retries retain the same protocol batch ID and content, but the ClickHouse tables do not store that identity. The collector's bounded live dedup cache suppresses duplicate submissions while an entry remains. A database retry after an unknown commit, or replay after cache eviction/restart, can insert repeated rows that remain visible and affect aggregation. There are no deduplicating views or `FINAL` guarantees. Counter rates can only be estimated from stored sums over an explicitly chosen time bucket; the per-collection duration is unavailable. Gauge timestamps have second precision, so tied observations cannot identify an exact latest value.
 
-The service assigns its database/table configuration; senders cannot select tables. Application, model version, source attributes, unit, numeric metric IDs, source-session UUID, sequence and duration remain ingestion metadata and are not stored in the ClickHouse tables. `allowed_application` binds the listener's shared token to one application; use separate service instances/tokens for separate trust domains. This is a single-token service, not a multi-tenant authorization server. Rotate the environment secret and restart gracefully.
+The service assigns its database/table configuration; senders cannot select tables. Application, model version, source attributes, unit, numeric metric IDs, source-session UUID, sequence and duration remain ingestion metadata and are not stored in the ClickHouse tables. `allowed_application` binds the listener's shared token to one application; use separate service instances/tokens for separate trust domains. This is a single-token service, not a multi-tenant authorization server. To rotate the token, update the active credential source and restart gracefully.
 
 The receiver reserves capacity for the entire batch before ACK and retains that reservation while writing/retrying. Queued plus in-flight data are capped by `max_pending_batches/max_pending_bytes`; request and connection limits bound receive/ACK states separately. A batch larger than a group is rejected before admission. Configure sender limits so ordinary batches fit all three budgets. MessagePack decoding bounds bytes, structure, rows, labels and strings before allocating the owned payload, then validates the retained model. Malformed layouts, field types, duplicate keys, unsupported versions and trailing data reject the whole message. Budget process memory for `max_requests × max_encoded_bytes` and temporary decoded structures in addition to pending bytes and the bounded dedup cache. Each writer also needs up to the `group_max_encoded_bytes` storage encoding budget (plus allocator capacity); the flat label columns repeat on every stored row. Exact JSON byte counting before admission and grouping prevents accepting a batch that cannot fit the configured storage encoding limit.
 
@@ -116,7 +133,7 @@ acknowledged as Enqueued and storage retries can insert duplicates.
 
 TCP v1 starts with `MXS1`, a big-endian u16 bearer-token byte length and token bytes (maximum 4096). The server responds `MXS1` or rejects. Each subsequent request and ACK is a big-endian u32 length followed by the same MessagePack payload as HTTP. Frames are bounded before allocation; requests are sequential per connection. Partial frames, deadlines, and EOF discard the connection. Reconnects resend the identical batch ID.
 
-`metrics-summary-collector.service` uses a dynamic unprivileged user and a read-only filesystem. Install the executable under `/usr/local/bin`, the TOML under `/etc/metrics-summary`, and a root-owned mode-0600 environment file containing secrets. Adjust `TimeoutStopSec` if you change the collector shutdown budget. The template sets `LimitNOFILE=65536`. Check the open-file limit on existing installations before increasing `max_connections`.
+`metrics-summary-collector.service` uses a dynamic unprivileged user and a read-only filesystem. Install the executable under `/usr/local/bin` and the TOML under `/etc/metrics-summary`. The dynamic user must be able to read the TOML. For this setup, prefer the optional root-owned `/etc/metrics-summary/collector.env` (mode 0600) for credentials. Adjust `TimeoutStopSec` if you change the collector shutdown budget. The template sets `LimitNOFILE=65536`. Check the open-file limit on existing installations before increasing `max_connections`.
 
 ## TLS and container deployment
 

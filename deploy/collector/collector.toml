@@ -1,8 +1,10 @@
-# Use your secret manager to set METRICS_COLLECTOR_TOKEN and any
-# required CLICKHOUSE_PASSWORD.
+# METRICS_COLLECTOR_TOKEN and CLICKHOUSE_PASSWORD override the corresponding
+# TOML values independently. Restrict access to any file containing credentials.
 # HTTP and framed TCP share one port. Set this address explicitly.
 # Bind a private IP or 127.0.0.1 instead when appropriate for your deployment.
 listen = "0.0.0.0:9091"
+# Required at startup unless METRICS_COLLECTOR_TOKEN is set.
+# bearer_token = "<ingestion-token>"
 # Defaults follow available CPUs, capped at 16 network threads and 8 writers.
 # Override each independently (1–64).
 # network_threads = 16
@@ -53,6 +55,8 @@ max_labels = 32
 endpoint = "http://127.0.0.1:8123"
 database = "metrics_summary"
 # username = "metrics_writer"
+# A password requires username. CLICKHOUSE_PASSWORD takes precedence.
+# password = "<clickhouse-password>"
 # Applies to business batches and collector self-metrics.
 async_insert = false
 connect_timeout_ms = 2000
