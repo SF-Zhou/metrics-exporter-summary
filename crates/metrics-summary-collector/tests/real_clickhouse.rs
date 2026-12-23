@@ -454,6 +454,7 @@ fn collector_exports_self_metrics_directly_and_flushes_on_shutdown() {
     let address = reservation.local_addr().unwrap();
     let mut config = toml::toml! {
         listen = (address.to_string())
+        bearer_token = "overridden-by-environment"
         [self_metrics]
         enabled = true
         interval_ms = 1000
@@ -467,11 +468,18 @@ fn collector_exports_self_metrics_directly_and_flushes_on_shutdown() {
     if let Some(username) = &db.username {
         backend.insert("username".into(), username.clone().into());
     }
+    if db.password.is_some() {
+        backend.insert("password".into(), "overridden-by-environment".into());
+    }
     if let Ok(path) = std::env::var("METRICS_CLICKHOUSE_CA_FILE") {
         backend.insert("ca_file".into(), path.into());
     }
     drop(reservation);
-    let mut process = Process::launch(&toml::to_string(&config).unwrap(), db.password.as_deref());
+    let mut process = Process::launch(
+        &toml::to_string(&config).unwrap(),
+        Some(TOKEN),
+        db.password.as_deref(),
+    );
     until(|| TcpStream::connect(address).is_ok());
 
     // Deliver the same identity on both transports. Only the first submission

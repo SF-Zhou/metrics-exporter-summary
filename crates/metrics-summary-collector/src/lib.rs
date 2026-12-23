@@ -603,6 +603,14 @@ pub struct ShutdownReport {
     pub dropped_after_acceptance: u64,
 }
 impl Collector {
+    /// Check that a bearer token contains 1..=4096 visible ASCII bytes.
+    pub fn validate_bearer_token(token: &str) -> Result<(), ConfigError> {
+        if token.is_empty() || token.len() > 4096 || !token.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(ConfigError("invalid bearer token".into()));
+        }
+        Ok(())
+    }
+
     /// Validate configuration and start one dedicated operating system thread per writer.
     ///
     /// Supply 1..=64 writers. Once transferred to their worker threads, database
@@ -629,10 +637,8 @@ impl Collector {
                 "writer concurrency must be between 1 and 64".into(),
             ));
         }
-        if bearer_token.as_ref().is_some_and(|t| {
-            t.is_empty() || t.len() > 4096 || !t.bytes().all(|b| b.is_ascii_graphic())
-        }) {
-            return Err(ConfigError("invalid bearer token".into()));
+        if let Some(token) = &bearer_token {
+            Self::validate_bearer_token(token)?;
         }
         let shared = Arc::new(Shared {
             state: Mutex::new(State {

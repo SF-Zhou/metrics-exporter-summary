@@ -195,9 +195,11 @@ or `tcp://127.0.0.1:9091` on the same host. When upgrading from rc.1, replace
 `http_listen` and `tcp_listen` with `listen` and update clients and proxies to
 use the shared address. See the [deployment guide](deploy/collector/README.md).
 
-Supply `METRICS_COLLECTOR_TOKEN` and any required `CLICKHOUSE_PASSWORD` through
-the environment. For encrypted transport, terminate TLS at an HTTPS proxy or
-a TCP tunnel.
+For rc.2, supply `METRICS_COLLECTOR_TOKEN` and any required `CLICKHOUSE_PASSWORD`
+through the environment. Builds from this checkout also accept a top-level
+`bearer_token` and a `password` under `[clickhouse]` in a private TOML file.
+Each environment variable takes precedence over its corresponding setting.
+For encrypted transport, terminate TLS at an HTTPS proxy or a TCP tunnel.
 
 The default `foldhash` feature assumes trusted batch producers. For untrusted
 senders, add `--no-default-features --features self-metrics` to the build command.

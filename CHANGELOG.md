@@ -4,6 +4,13 @@ All seven crates in this workspace share a release version.
 
 ## Unreleased
 
+### Added
+
+- The collector accepts a top-level `bearer_token` and `[clickhouse].password`
+  in TOML. `METRICS_COLLECTOR_TOKEN` and `CLICKHOUSE_PASSWORD` override the
+  corresponding settings independently. Startup logs identify the source
+  without printing credential values.
+
 ### Changed
 
 - The collector binary now uses TiKV jemalloc on non-MSVC targets.

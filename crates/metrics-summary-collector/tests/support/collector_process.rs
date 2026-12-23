@@ -12,17 +12,20 @@ pub struct Process {
 }
 
 impl Process {
-    pub fn launch(config: &str, password: Option<&str>) -> Self {
+    pub fn launch(config: &str, token: Option<&str>, password: Option<&str>) -> Self {
         let path = std::env::temp_dir().join(format!("metrics-collector-{}.toml", Uuid::new_v4()));
         std::fs::write(&path, config).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_metrics-summary-collector"));
         command
             .arg("--config")
             .arg(&path)
-            .env("METRICS_COLLECTOR_TOKEN", TOKEN)
+            .env_remove("METRICS_COLLECTOR_TOKEN")
             .env_remove("CLICKHOUSE_PASSWORD")
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        if let Some(token) = token {
+            command.env("METRICS_COLLECTOR_TOKEN", token);
+        }
         if let Some(password) = password {
             command.env("CLICKHOUSE_PASSWORD", password);
         }
