@@ -2,6 +2,13 @@
 
 All seven crates in this workspace share a release version.
 
+## Unreleased
+
+### Changed
+
+- The collector binary now uses TiKV jemalloc on non-MSVC targets.
+  Applications embedding the collector library keep their own allocator.
+
 ## 0.1.0-rc.2
 
 ### Upgrading from 0.1.0-rc.1

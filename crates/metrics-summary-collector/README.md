@@ -38,6 +38,10 @@ Each request streams canonical MessagePack into the deduplication fingerprint.
 Terminal entries expire in completion order. Pending entries stay protected
 until their worker reports completion, including across retries.
 
+On non-MSVC targets, the collector binary uses TiKV jemalloc even with
+`--no-default-features`. Cargo also builds jemalloc for library consumers
+on these targets, but the embedding application chooses its own global allocator.
+
 The default `foldhash` feature assumes trusted senders. It speeds up duplicate
 checks within batches and batch ID lookups for deduplication and pending work.
 For untrusted senders, build with `--no-default-features --features self-metrics`
