@@ -6,6 +6,9 @@ All seven crates in this workspace share a release version.
 
 ### Added
 
+- The ClickHouse sink and collector accept optional `async_insert_busy_timeout_ms`
+  (milliseconds) and `wait_for_async_insert_timeout` (seconds) settings for
+  asynchronous inserts. Business writes and self-metrics use the same settings.
 - The collector accepts a top-level `bearer_token` and `[clickhouse].password`
   in TOML. `METRICS_COLLECTOR_TOKEN` and `CLICKHOUSE_PASSWORD` override the
   corresponding settings independently. Startup logs identify the source

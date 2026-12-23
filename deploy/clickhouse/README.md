@@ -62,6 +62,10 @@ is not transactional: counters may succeed before distributions fail. Lost repli
 and partial writes report an unknown commit outcome. Retrying original batches
 may insert duplicates, including with async insertion; this crate performs one
 attempt per call. Async inserts always wait with `wait_for_async_insert=1`.
+Set `ClickHouseConfig.async_insert_busy_timeout_ms` (milliseconds) and
+`ClickHouseConfig.wait_for_async_insert_timeout` (seconds) to override the
+[async insert timeouts](../collector/README.md#clickhouse-async-insert-timeouts).
+Both default to `None`, preserving the server settings.
 Missing batches lose counter increments. Since per-row duration is not stored,
 the exact interval rate cannot be reconstructed from these tables alone; a query
 needs an externally known reporting interval. `queries.sql` provides raw scalar

@@ -23,6 +23,8 @@ fn sink_config(database: ClickHouseConfig) -> ClickHouseConfig {
         tls_ca_pem: database.tls_ca_pem,
         tables: database.tables,
         async_insert: database.async_insert,
+        async_insert_busy_timeout_ms: database.async_insert_busy_timeout_ms,
+        wait_for_async_insert_timeout: database.wait_for_async_insert_timeout,
         connect_timeout: database.connect_timeout.min(TIMEOUT),
         request_timeout: database.request_timeout.min(TIMEOUT),
         ..Default::default()
@@ -115,13 +117,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn self_metrics_follow_the_configured_insert_mode() {
+    fn self_metrics_follow_insert_settings_and_keep_their_own_deadline() {
         for async_insert in [false, true] {
             let config = sink_config(ClickHouseConfig {
                 async_insert,
+                async_insert_busy_timeout_ms: Some(80),
+                wait_for_async_insert_timeout: Some(2),
                 ..Default::default()
             });
             assert_eq!(config.async_insert, async_insert);
+            assert_eq!(config.async_insert_busy_timeout_ms, Some(80));
+            assert_eq!(config.wait_for_async_insert_timeout, Some(2));
+            assert_eq!(config.request_timeout, TIMEOUT);
         }
     }
 }

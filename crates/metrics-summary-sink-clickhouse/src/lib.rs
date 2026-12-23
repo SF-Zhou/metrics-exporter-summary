@@ -189,6 +189,12 @@ pub struct ClickHouseConfig {
     /// Always paired with `wait_for_async_insert=1`; success still waits for
     /// server confirmation.
     pub async_insert: bool,
+    /// ClickHouse async buffer flush timeout in milliseconds. With adaptive
+    /// flushing this is the upper bound. Omit to keep the server setting.
+    pub async_insert_busy_timeout_ms: Option<u32>,
+    /// Seconds ClickHouse waits for each async INSERT to flush. Omit to keep
+    /// the server setting. This does not extend the caller's write deadline.
+    pub wait_for_async_insert_timeout: Option<u32>,
     /// Maximum batches in one write group. Defaults to 256.
     pub max_group_batches: usize,
     /// Maximum sum of [`Batch::estimated_bytes`] in one group, in bytes.
@@ -217,6 +223,8 @@ impl Default for ClickHouseConfig {
             connect_timeout: Duration::from_secs(2),
             request_timeout: Duration::from_secs(10),
             async_insert: false,
+            async_insert_busy_timeout_ms: None,
+            wait_for_async_insert_timeout: None,
             max_group_batches: 256,
             max_group_bytes: 32 * 1024 * 1024,
             max_group_rows: 100_000,
@@ -237,6 +245,14 @@ impl fmt::Debug for ClickHouseConfig {
             .field("connect_timeout", &self.connect_timeout)
             .field("request_timeout", &self.request_timeout)
             .field("async_insert", &self.async_insert)
+            .field(
+                "async_insert_busy_timeout_ms",
+                &self.async_insert_busy_timeout_ms,
+            )
+            .field(
+                "wait_for_async_insert_timeout",
+                &self.wait_for_async_insert_timeout,
+            )
             .field("max_group_batches", &self.max_group_batches)
             .field("max_group_bytes", &self.max_group_bytes)
             .field("max_group_rows", &self.max_group_rows)
@@ -315,6 +331,14 @@ impl ClickHouseConfig {
         {
             return Err(ConfigError(
                 "timeouts must be positive and at most one hour",
+            ));
+        }
+        if self.async_insert_busy_timeout_ms == Some(0) {
+            return Err(ConfigError("async_insert_busy_timeout_ms must be positive"));
+        }
+        if self.wait_for_async_insert_timeout == Some(0) {
+            return Err(ConfigError(
+                "wait_for_async_insert_timeout must be positive (seconds)",
             ));
         }
         if self.max_group_batches == 0
@@ -707,7 +731,7 @@ impl ClickHouseBatchWriter {
         query: &str,
         body: Vec<u8>,
         deadline: Instant,
-        expect_empty: bool,
+        is_insert: bool,
     ) -> Result<Vec<u8>, WriteError> {
         let remaining =
             check_deadline(deadline, CommitOutcome::NotCommitted)?.min(self.config.request_timeout);
@@ -736,6 +760,14 @@ impl ClickHouseBatchWriter {
             .timeout(remaining)
             .header(reqwest::header::CONTENT_TYPE, "application/x-ndjson")
             .body(body);
+        if is_insert && self.config.async_insert {
+            if let Some(ms) = self.config.async_insert_busy_timeout_ms {
+                request = request.query(&[("async_insert_busy_timeout_ms", ms)]);
+            }
+            if let Some(seconds) = self.config.wait_for_async_insert_timeout {
+                request = request.query(&[("wait_for_async_insert_timeout", seconds)]);
+            }
+        }
         if let Some(username) = &self.config.username {
             request = request.basic_auth(username, self.config.password.as_ref());
         }
@@ -795,7 +827,7 @@ impl ClickHouseBatchWriter {
         if status == reqwest::StatusCode::OK
             && exception.is_none_or(|n| n == 0)
             && matching_id
-            && (!expect_empty || response_body.iter().all(u8::is_ascii_whitespace))
+            && (!is_insert || response_body.iter().all(u8::is_ascii_whitespace))
         {
             return Ok(response_body);
         }

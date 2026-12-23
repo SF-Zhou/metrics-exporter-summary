@@ -461,6 +461,8 @@ fn collector_exports_self_metrics_directly_and_flushes_on_shutdown() {
         instance = "self-test"
         [clickhouse]
         async_insert = true
+        async_insert_busy_timeout_ms = 80
+        wait_for_async_insert_timeout = 2
         endpoint = (db.endpoint.as_str())
         database = (db.database.as_str())
     };

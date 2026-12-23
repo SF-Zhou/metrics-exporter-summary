@@ -158,6 +158,18 @@ fn listener_accepts_ipv4_and_ipv6_in_every_build() {
 }
 
 #[test]
+fn async_insert_timeouts_must_be_positive_when_supplied() {
+    let config = "listen = '127.0.0.1:9091'\n[clickhouse]\nasync_insert = true";
+    for key in [
+        "async_insert_busy_timeout_ms",
+        "wait_for_async_insert_timeout",
+    ] {
+        check_config(&format!("{config}\n{key} = 1"), None);
+        check_config(&format!("{config}\n{key} = 0"), Some(key));
+    }
+}
+
+#[test]
 fn network_threads_range_is_validated_before_startup() {
     let config = "listen = \"127.0.0.1:9091\"";
     for valid in [1, 64] {
