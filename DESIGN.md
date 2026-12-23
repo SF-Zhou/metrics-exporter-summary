@@ -583,6 +583,7 @@ collector 的一次组写及重试有独立截止时间，已接收的 Enqueued 
 | 内存 `max_snapshots / max_retained_bytes` | 完整 snapshot 历史的次数与字节上限 |
 | 远端 `ack_policy` | Enqueued 或 ClickHouseConfirmed；决定 write/flush 的完成边界 |
 | 协议 `max_encoded_bytes` 与 `validation.max_batch_bytes / max_rows` | 编码与解码模型准入上限；v1 拒绝压缩，与发送端单批次预算协调 |
+| collector `network_threads` | 独立进程的 Tokio 网络工作线程数，负责 HTTP、TCP、解码和校验。嵌入式应用自行提供运行时 |
 | collector `max_connections / max_requests / max_pending_bytes` | 接收、排队、在途和待 ACK 状态的资源上限 |
 | collector `group_max_rows / group_max_bytes / group_max_delay` | ClickHouse 合批大小与最大等待时间 |
 | collector `write_concurrency / db_write_timeout / retry_deadline` | 数据库并发、单次操作与后台重试预算 |

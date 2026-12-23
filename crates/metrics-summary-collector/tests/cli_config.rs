@@ -71,6 +71,20 @@ fn listener_accepts_ipv4_and_ipv6_in_every_build() {
 }
 
 #[test]
+fn network_threads_range_is_validated_before_startup() {
+    let config = "listen = \"127.0.0.1:9091\"";
+    for valid in [1, 64] {
+        check_config(&format!("{config}\nnetwork_threads = {valid}"), None);
+    }
+    for invalid in [0, 65] {
+        check_config(
+            &format!("{config}\nnetwork_threads = {invalid}"),
+            Some("network_threads"),
+        );
+    }
+}
+
+#[test]
 fn legacy_listener_keys_are_rejected() {
     for field in ["http_listen", "tcp_listen"] {
         check_config(
@@ -129,7 +143,8 @@ fn configured_port_serves_native_tcp_and_http() {
         .unwrap()
         .local_addr()
         .unwrap();
-    let mut process = Process::launch(&format!("listen = \"{address}\""), None);
+    let config = format!("listen = \"{address}\"\nnetwork_threads = 1");
+    let mut process = Process::launch(&config, None);
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut handshake = metrics_summary_protocol::TCP_MAGIC.to_vec();
     handshake.extend_from_slice(&(TOKEN.len() as u16).to_be_bytes());

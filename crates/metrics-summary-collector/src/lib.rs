@@ -126,19 +126,19 @@ mod tcp;
 /// not a bound on total process RSS; decoding and storage encoding also need
 /// temporary memory.
 pub struct CollectorConfig {
-    /// Maximum concurrent HTTP/TCP connections across listeners. Default: 256.
+    /// Maximum concurrent HTTP/TCP connections across listeners. Default: 8,192.
     pub max_connections: usize,
     /// Maximum concurrent receiving requests and, separately, waiting submitters.
-    /// Default: 128 permits in each budget.
+    /// Default: 256 permits in each budget.
     pub max_requests: usize,
     /// Maximum encoded MessagePack request bytes, also bounded by `u32::MAX`.
     /// Default: 8 MiB.
     pub max_encoded_bytes: usize,
-    /// Maximum admitted batches across queue, writes, and retries. Default: 1,024.
+    /// Maximum admitted batches across queue, writes, and retries. Default: 8,192.
     pub max_pending_batches: usize,
-    /// Maximum retained model and cached payload bytes across all admitted batches. Default: 128 MiB.
+    /// Maximum retained model and cached payload bytes across all admitted batches. Default: 2 GiB.
     pub max_pending_bytes: usize,
-    /// Maximum source batches in one storage group. Default: 64.
+    /// Maximum source batches in one storage group. Default: 256.
     pub group_max_batches: usize,
     /// Maximum total metric rows in one storage group. Default: 100,000.
     pub group_max_rows: usize,
@@ -165,7 +165,7 @@ pub struct CollectorConfig {
     /// Base exponential retry backoff in milliseconds. Default: 100.
     /// Delay is this value times `2^min(attempt, 10)`, with attempts starting at 1.
     pub retry_backoff_ms: u64,
-    /// Maximum pending and terminal deduplication entries. Default: 4,096.
+    /// Maximum pending and terminal deduplication entries. Default: 262,144.
     /// Must cover [`Self::max_pending_batches`]; old terminal entries may be evicted.
     pub dedup_capacity: usize,
     /// Retention of terminal deduplication entries in milliseconds. Default: 300,000.
@@ -185,12 +185,12 @@ pub struct CollectorConfig {
 impl Default for CollectorConfig {
     fn default() -> Self {
         Self {
-            max_connections: 256,
-            max_requests: 128,
+            max_connections: 8192,
+            max_requests: 256,
             max_encoded_bytes: 8 * 1024 * 1024,
-            max_pending_batches: 1024,
-            max_pending_bytes: 128 * 1024 * 1024,
-            group_max_batches: 64,
+            max_pending_batches: 8192,
+            max_pending_bytes: 2 * 1024 * 1024 * 1024,
+            group_max_batches: 256,
             group_max_rows: 100_000,
             group_max_bytes: 32 * 1024 * 1024,
             group_max_encoded_bytes: 64 * 1024 * 1024,
@@ -200,7 +200,7 @@ impl Default for CollectorConfig {
             retry_deadline_ms: 60_000,
             retry_max_attempts: 5,
             retry_backoff_ms: 100,
-            dedup_capacity: 4096,
+            dedup_capacity: 262_144,
             dedup_ttl_ms: 300_000,
             allow_enqueued: true,
             allow_confirmed: true,

@@ -84,11 +84,39 @@ The receiver reserves capacity for the entire batch before ACK and retains that 
 
 Label keys are an end-to-end application/storage convention, with no allowlist or `extra_labels` setting. `host` defaults from `Source.hostname`, and `instance` from `Source.instance`; explicit row labels override either. All other labels are preserved as supplied. Size, count and content validation still apply. Provision compatible string columns in the tables that receive each label and update dashboard grouping to include those dimensions. The CLI passes its resource validation limits to storage and the library rejects mismatched limits. Storage field collisions fail local encoding preflight; actual column existence and types are checked by the writer, so an Enqueued ACK does not promise that an application's column exists. Omitted columns, including distribution `method` and counter `type` unless supplied explicitly, use database defaults.
 
-Omitting `write_concurrency` starts one writer thread. The example [collector.toml](collector.toml) explicitly starts two. Each writer has its own ClickHouse client. The default group limits include 64 source batches and a 100 ms age trigger. No thread is created per request. Confirmation request timeout should exceed group delay plus expected database/retry latency; a timeout reports an unknown outcome and never cancels accepted work. Collector retries have independent time and attempt limits. There is no WAL: process crashes can lose data already acknowledged Enqueued. Storage retries can produce duplicate rows because the storage schema has no deduplication identity; account for this when using the resulting counts.
+### Size the collector
+
+Build from this checkout to configure `network_threads`. The rc.2 binary
+rejects that key. Set both worker counts at the top level of the TOML, before
+any section headers. Each accepts 1–64. The defaults follow the available CPU
+count, capped at 16 network threads and 8 writers. If CPU availability is
+unknown, both default to 2. The startup log shows both effective values.
+
+- `network_threads` controls the Tokio workers that serve HTTP and TCP,
+  decode requests and validate batches. Embedded applications provide their
+  own runtime.
+- `write_concurrency` controls dedicated writer threads, each with a separate
+  ClickHouse client. A group can contain up to 256 batches, 100,000 rows,
+  32 MiB of model data and 64 MiB of JSON. After 100 ms the oldest queued
+  batch is eligible for the next available writer even if the group is small.
+
+Allow room for idle connections, reconnects and probes within the 8,192
+connection limit. By default up to 256 requests can be in progress at once.
+Clients waiting for ClickHouse confirmation hold a request slot until the ACK
+or timeout. Test synchronized reporting bursts with the intended ACK policy.
+By default, the collector allows up to 8,192 pending batches and 2 GiB of
+retained data, including in-flight writes. Memory is allocated on demand.
+Watch `rejected_requests`, `pending_bytes` and `oldest_pending_age_ms` in
+`/diagnostics` before increasing concurrency.
+
+Set confirmation timeouts above the grouping delay and expected database and
+retry latency. A timeout leaves the outcome unknown and never cancels accepted
+work. The collector has no write-ahead log. Crashes can lose batches
+acknowledged as Enqueued and storage retries can insert duplicates.
 
 TCP v1 starts with `MXS1`, a big-endian u16 bearer-token byte length and token bytes (maximum 4096). The server responds `MXS1` or rejects. Each subsequent request and ACK is a big-endian u32 length followed by the same MessagePack payload as HTTP. Frames are bounded before allocation; requests are sequential per connection. Partial frames, deadlines, and EOF discard the connection. Reconnects resend the identical batch ID.
 
-`metrics-summary-collector.service` is a systemd template using a dynamic unprivileged user and a read-only filesystem. Install the executable under `/usr/local/bin`, the TOML under `/etc/metrics-summary`, and a root-owned mode-0600 environment file containing secrets. Adjust `TimeoutStopSec` if you change the collector shutdown budget. The binary uses two Tokio network threads; storage concurrency remains configurable through dedicated writer threads.
+`metrics-summary-collector.service` uses a dynamic unprivileged user and a read-only filesystem. Install the executable under `/usr/local/bin`, the TOML under `/etc/metrics-summary`, and a root-owned mode-0600 environment file containing secrets. Adjust `TimeoutStopSec` if you change the collector shutdown budget. The template sets `LimitNOFILE=65536`. Check the open-file limit on existing installations before increasing `max_connections`.
 
 ## TLS and container deployment
 
