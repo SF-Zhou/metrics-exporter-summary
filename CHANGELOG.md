@@ -4,8 +4,31 @@ All seven crates in this workspace share a release version.
 
 ## Unreleased
 
+## 0.1.0-rc.3
+
+### Upgrading from 0.1.0-rc.2
+
+- Explicit collector limits still apply. Check that `[collector].dedup_capacity`
+  is at least `max_pending_batches`. If you set only `dedup_capacity = 4096`,
+  restore `max_pending_batches = 1024` or raise the capacity to at least 8192
+  to pass startup validation. Review memory and file descriptor limits. The
+  updated systemd unit raises `LimitNOFILE` from 4096 to 65536.
+- Building the collector on non-MSVC targets now requires a C compiler and Make.
+- For complete `ClickHouseConfig` literals, add `wait_for_async_insert: true`,
+  `async_insert_busy_timeout_ms: None` and `wait_for_async_insert_timeout: None`
+  or use `..Default::default()`. Account for `clickhouse_enqueued_batches`
+  when constructing or destructuring collector `Diagnostics`.
+- Custom `GroupWriter` implementations that return before storage confirmation
+  should return `false` from `confirms_storage()`. Switch clients to
+  `AckPolicy::Enqueued` before opting out of confirmation.
+
+The minimum Rust version remains 1.100. The supplied ClickHouse tables and
+MessagePack wire version 1 are unchanged.
+
 ### Added
 
+- The [collector demo](crates/metrics-summary-sink-remote/examples/collector_demo.rs)
+  sends a counter, a gauge and a histogram over HTTP or framed TCP.
 - With `async_insert = true`, set `[clickhouse].wait_for_async_insert = false` to
   return after ClickHouse accepts each INSERT into its buffer. This disables
   confirmed ACKs and exposes `clickhouse_enqueued_batches` separately. Later

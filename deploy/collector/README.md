@@ -2,17 +2,17 @@
 
 ## Build and configure
 
-Install rc.2 and download the matching configuration template.
+On non-MSVC targets the collector binary uses TiKV jemalloc, which requires
+a C compiler and Make at build time. MSVC builds use the system allocator.
+Install rc.3 and download the matching configuration template.
 
 ```sh
-cargo install metrics-summary-collector --version '=0.1.0-rc.2' --locked
-curl -fsSL -o collector-rc.2.toml https://raw.githubusercontent.com/SF-Zhou/metrics-exporter-summary/v0.1.0-rc.2/deploy/collector/collector.toml
-metrics-summary-collector --config collector-rc.2.toml --check-config
+cargo install metrics-summary-collector --version '=0.1.0-rc.3' --locked
+curl -fsSL -o collector-rc.3.toml https://raw.githubusercontent.com/SF-Zhou/metrics-exporter-summary/v0.1.0-rc.3/deploy/collector/collector.toml
+metrics-summary-collector --config collector-rc.3.toml --check-config
 ```
 
 To build from a checkout, run the following commands from the workspace root.
-On non-MSVC targets the collector binary uses TiKV jemalloc, which requires
-a C compiler and Make at build time. MSVC builds use the system allocator.
 
 ```sh
 cargo build --release -p metrics-summary-collector
@@ -61,8 +61,7 @@ authentication and validation rules are unchanged.
 
 Apply the [ClickHouse schema](../clickhouse/README.md) first. Supply the
 ingestion token and any required database password through the service manager
-or a private TOML file. The rc.2 binary only accepts the environment variables.
-Build from this checkout before adding either TOML key.
+or a private TOML file.
 
 | Credential | TOML setting | Environment variable |
 | --- | --- | --- |
@@ -105,8 +104,7 @@ Label keys are an end-to-end application/storage convention, with no allowlist o
 
 By default the collector waits for ClickHouse to confirm each INSERT. To
 return from the database write when ClickHouse accepts the data into its
-async buffer, build from this checkout and set both keys in the existing
-`[clickhouse]` section.
+async buffer, set both keys in the existing `[clickhouse]` section.
 
 ```toml
 [clickhouse]
@@ -130,9 +128,8 @@ ClickHouse increments `clickhouse_enqueued_batches` and leaves
 
 ### ClickHouse async insert timeouts
 
-Build from this checkout before adding the timeout keys. The following example
-sets an 80 ms buffer timeout and allows ClickHouse up to two seconds to confirm
-each asynchronous INSERT.
+The following example sets an 80 ms buffer timeout and allows ClickHouse up
+to two seconds to confirm each asynchronous INSERT.
 
 ```toml
 [clickhouse]
@@ -162,9 +159,8 @@ own one-second budget for both tables.
 
 ### Size the collector
 
-Build from this checkout to configure `network_threads`. The rc.2 binary
-rejects that key. Set both worker counts at the top level of the TOML, before
-any section headers. Each accepts 1–64. The defaults follow the available CPU
+Set both worker counts at the top level of the TOML, before any section
+headers. Each accepts 1–64. The defaults follow the available CPU
 count, capped at 16 network threads and 8 writers. If CPU availability is
 unknown, both default to 2. The startup log shows both effective values.
 
