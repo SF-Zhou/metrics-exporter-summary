@@ -26,8 +26,8 @@ The memory sink needs no database or async runtime.
 
 ```toml
 [dependencies]
-metrics-exporter-summary = "=0.1.0-rc.2"
-metrics-summary-sink-memory = "=0.1.0-rc.2"
+metrics-exporter-summary = "=0.1.0-rc.3"
+metrics-summary-sink-memory = "=0.1.0-rc.3"
 ```
 
 Save this as `src/main.rs` and run `cargo run`. The example uses a local recorder
@@ -185,7 +185,7 @@ Install the release candidate and validate the
 The check runs without opening a listener or writing to ClickHouse.
 
 ```sh
-cargo install metrics-summary-collector --version '=0.1.0-rc.2' --locked
+cargo install metrics-summary-collector --version '=0.1.0-rc.3' --locked
 metrics-summary-collector --config deploy/collector/collector.toml --check-config
 ```
 
@@ -195,11 +195,20 @@ or `tcp://127.0.0.1:9091` on the same host. When upgrading from rc.1, replace
 `http_listen` and `tcp_listen` with `listen` and update clients and proxies to
 use the shared address. See the [deployment guide](deploy/collector/README.md).
 
-For rc.2, supply `METRICS_COLLECTOR_TOKEN` and any required `CLICKHOUSE_PASSWORD`
-through the environment. Builds from this checkout also accept a top-level
-`bearer_token` and a `password` under `[clickhouse]` in a private TOML file.
-Each environment variable takes precedence over its corresponding setting.
+Set `METRICS_COLLECTOR_TOKEN` and any required `CLICKHOUSE_PASSWORD` in the
+environment, or use a top-level `bearer_token` and a `password` under
+`[clickhouse]` in a private TOML file. Each environment variable overrides
+its corresponding setting. The collector logs overrides without printing values.
 For encrypted transport, terminate TLS at an HTTPS proxy or a TCP tunnel.
+
+To send sample metrics to a running collector, export `METRICS_COLLECTOR_TOKEN`
+in the client shell and run the [demo](crates/metrics-summary-sink-remote/examples/collector_demo.rs)
+from the workspace root. It uses `AckPolicy::Enqueued` and the sample ClickHouse schema.
+
+```sh
+METRICS_COLLECTOR_URL=http://127.0.0.1:9091/v1/batches \
+  cargo run -p metrics-summary-sink-remote --example collector_demo
+```
 
 The default `foldhash` feature assumes trusted batch producers. For untrusted
 senders, add `--no-default-features --features self-metrics` to the build command.

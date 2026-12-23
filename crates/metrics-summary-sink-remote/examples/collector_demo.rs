@@ -10,8 +10,8 @@
 //! cargo run -p metrics-summary-sink-remote --example collector_demo
 //! ```
 //!
-//! Use `METRICS_COLLECTOR_URL=tcp://collector.example.com:10000` to send the
-//! same batches over the collector's framed TCP transport.
+//! Use `METRICS_COLLECTOR_URL=tcp://127.0.0.1:9091` for framed TCP.
+//! The TCP endpoint requires a numeric IP address and a port.
 //!
 //! Optional environment:
 //! - `METRICS_INSTANCE`: instance label (default `pid-<pid>`)
