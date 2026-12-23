@@ -11,6 +11,8 @@ metrics-summary-collector --config collector-rc.2.toml --check-config
 ```
 
 To build from a checkout, run the following commands from the workspace root.
+On non-MSVC targets the collector binary uses TiKV jemalloc, which requires
+a C compiler and Make at build time. MSVC builds use the system allocator.
 
 ```sh
 cargo build --release -p metrics-summary-collector

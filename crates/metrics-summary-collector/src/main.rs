@@ -12,6 +12,10 @@ use std::{
 };
 use tokio::{net::TcpListener, sync::oneshot};
 
+#[cfg(not(target_env = "msvc"))]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 #[derive(Parser)]
 #[command(
     version,
