@@ -61,7 +61,11 @@ There is no database retry identity or deduplication guarantee. A two-table writ
 is not transactional: counters may succeed before distributions fail. Lost replies
 and partial writes report an unknown commit outcome. Retrying original batches
 may insert duplicates, including with async insertion; this crate performs one
-attempt per call. Async inserts always wait with `wait_for_async_insert=1`.
+attempt per call. Async inserts wait for storage by default. With
+`async_insert = true` and `wait_for_async_insert = false`, success means
+ClickHouse accepted each INSERT into its async buffer (`RemoteAccepted`).
+Later flush errors can cause silent loss. See the
+[collector ACK requirements](../collector/README.md#clickhouse-async-inserts).
 Set `ClickHouseConfig.async_insert_busy_timeout_ms` (milliseconds) and
 `ClickHouseConfig.wait_for_async_insert_timeout` (seconds) to override the
 [async insert timeouts](../collector/README.md#clickhouse-async-insert-timeouts).

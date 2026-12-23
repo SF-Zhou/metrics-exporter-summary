@@ -40,6 +40,7 @@ retry_backoff_ms = 100
 dedup_capacity = 262144
 dedup_ttl_ms = 300000
 allow_enqueued = true
+# Disabled automatically for async inserts with wait_for_async_insert = false.
 allow_confirmed = true
 # Bind this listener's token to a single application if tenant isolation is required.
 # allowed_application = "orders"
@@ -59,7 +60,10 @@ database = "metrics_summary"
 # password = "<clickhouse-password>"
 # Applies to business batches and collector self-metrics.
 async_insert = false
-# Optional positive integers for async inserts. Omit to keep server settings.
+# Set to false to return when ClickHouse queues an async insert.
+# Subsequent flush failures can go unnoticed.
+# wait_for_async_insert = true
+# Optional positive integer timeouts. Omit to keep server settings.
 # async_insert_busy_timeout_ms = 80  # Buffer flush timeout in milliseconds
-# wait_for_async_insert_timeout = 2  # Confirmation timeout in seconds per INSERT
+# wait_for_async_insert_timeout = 2  # Seconds per INSERT when waiting
 connect_timeout_ms = 2000

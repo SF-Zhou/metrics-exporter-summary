@@ -665,7 +665,8 @@ impl std::error::Error for ValidationError {}
 pub enum CompletionBoundary {
     /// The whole batch has been atomically published to a local reader.
     LocalPublished,
-    /// A collector owns the whole batch in its bounded memory queue.
+    /// A remote collector or ClickHouse async queue has accepted the batch.
+    /// A later flush can still fail.
     RemoteAccepted,
     /// All required storage insertions have been acknowledged.
     StorageConfirmed,

@@ -101,6 +101,33 @@ The receiver reserves capacity for the entire batch before ACK and retains that 
 
 Label keys are an end-to-end application/storage convention, with no allowlist or `extra_labels` setting. `host` defaults from `Source.hostname`, and `instance` from `Source.instance`; explicit row labels override either. All other labels are preserved as supplied. Size, count and content validation still apply. Provision compatible string columns in the tables that receive each label and update dashboard grouping to include those dimensions. The CLI passes its resource validation limits to storage and the library rejects mismatched limits. Storage field collisions fail local encoding preflight; actual column existence and types are checked by the writer, so an Enqueued ACK does not promise that an application's column exists. Omitted columns, including distribution `method` and counter `type` unless supplied explicitly, use database defaults.
 
+### ClickHouse async inserts
+
+By default the collector waits for ClickHouse to confirm each INSERT. To
+return from the database write when ClickHouse accepts the data into its
+async buffer, build from this checkout and set both keys in the existing
+`[clickhouse]` section.
+
+```toml
+[clickhouse]
+async_insert = true
+wait_for_async_insert = false
+```
+
+`wait_for_async_insert` is a TOML boolean and defaults to `true`.
+Synchronous inserts always wait. With asynchronous inserts and waiting disabled,
+the writer checks the HTTP response and reports immediate errors. **Later
+flush failures and data loss are invisible to the collector.** Shutdown drains
+the collector queue only. It does not force a ClickHouse flush.
+
+Use `AckPolicy::Enqueued` on all clients before switching. This ACK still
+means the collector has admitted the batch to memory. The collector requires
+`allow_enqueued = true` and rejects `ClickHouseConfirmed` requests before
+admission, even if `allow_confirmed = true`. A successful submission to
+ClickHouse increments `clickhouse_enqueued_batches` and leaves
+`clickhouse_confirmed_batches`, `inserted_groups`, `inserted_rows` and
+`last_confirmed_unix_ms` unchanged.
+
 ### ClickHouse async insert timeouts
 
 Build from this checkout before adding the timeout keys. The following example
@@ -114,9 +141,8 @@ async_insert_busy_timeout_ms = 80
 wait_for_async_insert_timeout = 2
 ```
 
-Both settings are optional positive integers. Omit either to inherit the
-server setting. The collector sends them only on asynchronous INSERTs and
-always requests confirmation with `wait_for_async_insert=1`.
+Both timeouts are optional positive integers. Omit either to inherit the
+server setting. The collector sends them only on asynchronous INSERTs.
 
 - `async_insert_busy_timeout_ms` controls server-side buffering in **milliseconds**.
   [Adaptive flushing](https://clickhouse.com/blog/clickhouse-release-24-02)
@@ -124,7 +150,8 @@ always requests confirmation with `wait_for_async_insert=1`.
   reads this timeout when the server initializes the queue. Set it in the
   server's default profile on that version. Per-request overrides have no effect.
 - `wait_for_async_insert_timeout` limits the server's confirmation wait in
-  **seconds**. A timeout can be followed by a successful flush. Retrying
+  **seconds**. The collector omits it when `wait_for_async_insert = false`.
+  A timeout can be followed by a successful flush. Retrying
   the batch can then duplicate rows.
 
 The collector groups batches locally for up to `[collector].group_max_delay_ms`
@@ -209,10 +236,9 @@ The only labels are `host` and `instance`. Set a distinct `instance` for each co
 same host (default `"collector"`). Reserve the `collector.` prefix for these metrics.
 
 A dedicated recorder and ClickHouse sink use the same connection settings,
-tables and [async insert settings](#clickhouse-async-insert-timeouts) as business writes. With
-`async_insert = true`, the self-monitoring worker waits for ClickHouse to
-confirm each insert. Allow for server-side buffering of both tables within
-the one-second export budget.
+tables and [async insert settings](#clickhouse-async-inserts) as business writes.
+When waiting for confirmation, allow for server-side buffering of both tables
+within the one-second export budget.
 Samples bypass ingestion, deduplication, grouping and ACKs. Export is best
 effort. Shutdown waits up to one second for the final export within the existing
 `shutdown_timeout_ms` budget. A database outage can leave gaps in these metrics.
@@ -227,7 +253,7 @@ and gauges store snapshots in `counters`. Histograms go to `distributions`.
 | Counter | `rejected_requests` | Admission and decode failures, HTTP ingestion rejections including authentication and body errors, and TCP failures after reading a frame length. Excludes handshakes, probes and failures after admission. |
 | Counter | `received_bytes` | Complete HTTP ingestion bodies and TCP payloads passed to the decoder, including decode failures. Excludes headers, framing and incomplete reads. |
 | Counter | `retries` | Additional writer calls after the initial attempt. A backoff that expires without a new attempt adds zero. |
-| Counter | `accepted_batches`, `clickhouse_confirmed_batches`, `dropped_after_acceptance`, `duplicate_requests`, `inserted_groups`, `inserted_rows` | Changes in the corresponding cumulative diagnostics. |
+| Counter | `accepted_batches`, `clickhouse_enqueued_batches`, `clickhouse_confirmed_batches`, `dropped_after_acceptance`, `duplicate_requests`, `inserted_groups`, `inserted_rows` | Changes in the corresponding cumulative diagnostics. |
 | Gauge | `pending_batches`, `pending_bytes`, `retrying_batches`, `retrying_bytes`, `oldest_pending_age_ms`, `dedup_entries`, `closing` | Current backlog, retry and deduplication state. `closing` is 1 during shutdown and 0 otherwise. |
 | Gauge | `pending_batches_usage_bps`, `pending_bytes_usage_bps` | Share of each pending limit used, in basis points. Divide by 100 for percent. |
 | Gauge | `last_confirmed_unix_ms`, `last_write_error_unix_ms` | Time of the latest confirmed group or write error. Zero until the first event. |

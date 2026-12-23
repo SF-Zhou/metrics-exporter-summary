@@ -47,6 +47,7 @@ fn deadline() -> Instant {
 }
 #[derive(Default)]
 struct Record {
+    queue_only: bool,
     groups: Mutex<Vec<Vec<Arc<Batch>>>>,
     attempts: AtomicUsize,
     failures: AtomicUsize,
@@ -56,6 +57,10 @@ struct Record {
 }
 struct Writer(Arc<Record>);
 impl GroupWriter for Writer {
+    fn confirms_storage(&self) -> bool {
+        !self.0.queue_only
+    }
+
     fn write_group(&mut self, batches: &[PreparedBatch], until: Instant) -> Result<(), WriteError> {
         self.0.attempts.fetch_add(1, Ordering::SeqCst);
         let mut block = self.0.block.lock().unwrap();
@@ -211,6 +216,61 @@ async fn self_metrics_separate_queue_snapshots_groups_and_write_attempts() {
         .rows
         .iter()
         .any(|row| row.name.as_ref() == "collector.group_batches"));
+}
+
+#[tokio::test]
+async fn queue_acceptance_drains_and_deduplicates_without_confirming_storage() {
+    let record = Arc::new(Record {
+        queue_only: true,
+        ..Default::default()
+    });
+    let collector = setup(config(), record.clone());
+    assert!(!collector.config().allow_confirmed);
+    let b = batch(1);
+    let submit = |policy| collector.submit(b.clone(), policy, deadline());
+    assert_eq!(
+        submit(AckPolicy::ClickHouseConfirmed).await.status,
+        Status::Invalid as i32
+    );
+    assert_eq!(collector.diagnostics().accepted_batches, 0);
+    assert_eq!(submit(AckPolicy::Enqueued).await.status, Status::Ok as i32);
+    until(|| collector.diagnostics().clickhouse_enqueued_batches == 1).await;
+    assert_eq!(submit(AckPolicy::Enqueued).await.status, Status::Ok as i32);
+    assert_eq!(
+        submit(AckPolicy::ClickHouseConfirmed).await.status,
+        Status::Invalid as i32
+    );
+    let report = collector.shutdown(deadline()).await;
+    assert!(report.drained);
+    assert_eq!(report.dropped_after_acceptance, 0);
+    let d = collector.diagnostics();
+    assert_eq!(d.accepted_batches, 1);
+    assert_eq!(d.duplicate_requests, 1);
+    assert_eq!(d.clickhouse_enqueued_batches, 1);
+    assert_eq!(d.clickhouse_confirmed_batches, 0);
+    assert_eq!(d.last_confirmed_unix_ms, None);
+    assert_eq!((d.inserted_groups, d.inserted_rows), (0, 0));
+    assert_eq!(record.attempts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn every_writer_must_support_confirmed_acks() {
+    let writers = || -> Vec<Box<dyn GroupWriter>> {
+        let writer =
+            ClickHouseBatchWriter::new(metrics_summary_sink_clickhouse::ClickHouseConfig {
+                async_insert: true,
+                wait_for_async_insert: false,
+                ..Default::default()
+            })
+            .unwrap();
+        vec![Box::new(Writer(Arc::default())), Box::new(writer)]
+    };
+    let mut cfg = config();
+    cfg.allow_enqueued = false;
+    assert!(Collector::new(cfg, None, writers()).is_err());
+    let collector = Collector::new(config(), None, writers()).unwrap();
+    assert!(!collector.config().allow_confirmed);
+    assert!(collector.shutdown(deadline()).await.drained);
 }
 
 #[tokio::test]

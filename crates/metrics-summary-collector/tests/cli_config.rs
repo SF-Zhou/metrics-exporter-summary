@@ -158,6 +158,34 @@ fn listener_accepts_ipv4_and_ipv6_in_every_build() {
 }
 
 #[test]
+fn async_insert_wait_requires_a_boolean_and_defaults_to_true() {
+    let base = "listen = '127.0.0.1:9091'\n[clickhouse]\nasync_insert = true";
+    let text = format!("{base}\nwait_for_async_insert = false");
+    let log = run_check(&mut ConfigFile::new(&text).command(), true);
+    assert!(log.contains("wait_for_async_insert = false disables ClickHouseConfirmed"));
+    check_config(
+        &format!("{text}\n[collector]\nallow_enqueued = false"),
+        Some("allow_enqueued"),
+    );
+    for setting in ["", "wait_for_async_insert = true"] {
+        check_config(
+            &format!("{base}\n{setting}\n[collector]\nallow_enqueued = false"),
+            None,
+        );
+    }
+    check_config(
+        "listen = '127.0.0.1:9091'\n[clickhouse]\nasync_insert = false\nwait_for_async_insert = false\n[collector]\nallow_enqueued = false",
+        None,
+    );
+    for invalid in ["0", "1", "'true'", "'false'"] {
+        check_config(
+            &format!("{base}\nwait_for_async_insert = {invalid}"),
+            Some("invalid TOML"),
+        );
+    }
+}
+
+#[test]
 fn async_insert_timeouts_must_be_positive_when_supplied() {
     let config = "listen = '127.0.0.1:9091'\n[clickhouse]\nasync_insert = true";
     for key in [

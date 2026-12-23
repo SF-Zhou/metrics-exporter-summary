@@ -491,7 +491,7 @@ ClickHouse crate 同时提供 `ClickHouseSink` 和 `ClickHouseBatchWriter::write
 
 一个 Batch 最多涉及两张表，完成报告必须等待全部必要插入成功。这里不提供跨表事务；部分成功后的重试可能重复插入已经成功的行，现有表没有可用的源批次去重键。查询直接读取两表，重复行会影响累计值和加权均值。
 
-共享 ClickHouseBatchWriter 等待 ClickHouse 插入确认。使用 `async_insert=1` 时强制 `wait_for_async_insert=1`，等待服务端实际执行缓冲写入；RemoteSink 的 Enqueued 仅表示更早的 collector 准入成功。复制和故障持久性仍由部署决定。
+共享 ClickHouseBatchWriter 默认等待 ClickHouse 插入确认。启用异步插入并设置 `wait_for_async_insert = false` 后，写入成功表示 ClickHouse 已接收数据，直接 sink 报告 `RemoteAccepted`。后台刷盘失败不会通知写入方。此时 collector 仅接受 `Enqueued`，它表示更早的 collector 内存准入成功。要求 `ClickHouseConfirmed` 的请求在准入前被拒绝。
 
 Grafana 通过只读数据源直接查询 ClickHouse。例如：
 
@@ -623,7 +623,7 @@ collector 是另一进程，需要单独预算网络接收与解码、待处理 
 - 采集扫描、归并、写出耗时及采集周期超时。
 - 最后一次成功写入时间，flush/shutdown 未确认的数据数量。
 
-内存后端另计快照保留范围、淘汰次数和字节、查询缺口；不将正常淘汰算成写入失败。collector 区分 `accepted_batches`、`clickhouse_confirmed_batches`、`dropped_after_acceptance`、重试中批次/字节和最老待处理年龄。Enqueued ACK 的计数不能命名为“已落库”；源端最后成功时间表示达到其配置的 ACK 边界。
+内存后端另计快照保留范围、淘汰次数和字节、查询缺口。collector 区分内存准入 `accepted_batches`、未等待落库的成功提交 `clickhouse_enqueued_batches`、确认写入 `clickhouse_confirmed_batches`、准入后丢弃 `dropped_after_acceptance`、重试中批次/字节和最老待处理年龄。源端最后成功时间表示达到其配置的 ACK 边界。
 
 后端失败不能通过同一个 Recorder 递归记录失败指标。存储客户端或日志层若会再次产生 metrics，也需要隔离或重入保护。
 
