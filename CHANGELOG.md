@@ -6,6 +6,10 @@ All seven crates in this workspace share a release version.
 
 ### Added
 
+- With `async_insert = true`, set `[clickhouse].wait_for_async_insert = false` to
+  return after ClickHouse accepts each INSERT into its buffer. This disables
+  confirmed ACKs and exposes `clickhouse_enqueued_batches` separately. Later
+  flush errors can cause silent loss. Waiting remains the default.
 - The ClickHouse sink and collector accept optional `async_insert_busy_timeout_ms`
   (milliseconds) and `wait_for_async_insert_timeout` (seconds) settings for
   asynchronous inserts. Business writes and self-metrics use the same settings.

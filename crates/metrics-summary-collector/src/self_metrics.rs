@@ -38,6 +38,7 @@ collector_metrics! {
     group_rows: Histogram,
     group_wait_ns: Histogram,
     accepted_batches: Counter,
+    clickhouse_enqueued_batches: Counter,
     clickhouse_confirmed_batches: Counter,
     dropped_after_acceptance: Counter,
     retries: Counter,
@@ -130,6 +131,8 @@ impl Collector {
                 .saturating_add(d.rejected_requests),
         );
         m.accepted_batches.absolute(d.accepted_batches);
+        m.clickhouse_enqueued_batches
+            .absolute(d.clickhouse_enqueued_batches);
         m.clickhouse_confirmed_batches
             .absolute(d.clickhouse_confirmed_batches);
         m.dropped_after_acceptance
@@ -187,7 +190,7 @@ mod tests {
                 .unwrap();
             (recorder, control, reader)
         };
-        let count = 26;
+        let count = 27;
         let (small, control, _) = monitoring(count - 1);
         let err = collector.bind_self_metrics(&small).unwrap_err();
         assert!(err.0.contains("capacity"));

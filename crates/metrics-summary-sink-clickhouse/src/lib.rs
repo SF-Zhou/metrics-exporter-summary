@@ -91,14 +91,17 @@
 //!
 //! # Completion, retries, and thread ownership
 //!
-//! Each call performs one attempt. A successful nonempty write confirms
-//! ClickHouse acceptance under the server's durability settings. Async insertion,
-//! when enabled, always waits with `wait_for_async_insert=1`. There is no database
-//! retry identity or deduplication guarantee. Writes to the two tables are not
-//! transactional: one table may commit before the other fails. Lost replies or
-//! partial writes can return [`CommitOutcome::Unknown`]; retrying the original
-//! immutable batches can insert duplicates. The caller owns retry policy; the
-//! recorder supplies its own bounded retry policy when using [`ClickHouseSink`].
+//! Each call performs one attempt and waits for ClickHouse to confirm storage by
+//! default. With `async_insert = true` and `wait_for_async_insert = false`, success
+//! means ClickHouse accepted the data into its async buffer. The caller still
+//! receives immediate HTTP errors. Subsequent flush failures or a server crash
+//! can lose data without reporting an error to the caller.
+//!
+//! There is no database retry identity or deduplication guarantee. One table
+//! may commit before the other fails. Lost replies or partial writes can return
+//! [`CommitOutcome::Unknown`]. Retrying the original immutable batches can insert
+//! duplicates. The caller owns retry policy. When using [`ClickHouseSink`], the
+//! recorder supplies its own bounded retry policy.
 //!
 //! Constructors perform local validation without initializing the HTTP runtime.
 //! After the first schema check or nonempty write initializes the blocking HTTP
@@ -186,14 +189,16 @@ pub struct ClickHouseConfig {
     /// taking whichever timeout is shorter.
     pub request_timeout: Duration,
     /// Enables server-side asynchronous insertion. Defaults to `false`.
-    /// Always paired with `wait_for_async_insert=1`; success still waits for
-    /// server confirmation.
     pub async_insert: bool,
+    /// Wait for ClickHouse to flush asynchronous inserts. Defaults to `true`.
+    /// Set to `false` to return after buffer acceptance. Ignored for synchronous inserts.
+    pub wait_for_async_insert: bool,
     /// ClickHouse async buffer flush timeout in milliseconds. With adaptive
     /// flushing this is the upper bound. Omit to keep the server setting.
     pub async_insert_busy_timeout_ms: Option<u32>,
     /// Seconds ClickHouse waits for each async INSERT to flush. Omit to keep
-    /// the server setting. This does not extend the caller's write deadline.
+    /// the server setting. Sent only when waiting for an async flush. This
+    /// does not extend the caller's write deadline.
     pub wait_for_async_insert_timeout: Option<u32>,
     /// Maximum batches in one write group. Defaults to 256.
     pub max_group_batches: usize,
@@ -223,6 +228,7 @@ impl Default for ClickHouseConfig {
             connect_timeout: Duration::from_secs(2),
             request_timeout: Duration::from_secs(10),
             async_insert: false,
+            wait_for_async_insert: true,
             async_insert_busy_timeout_ms: None,
             wait_for_async_insert_timeout: None,
             max_group_batches: 256,
@@ -245,6 +251,7 @@ impl fmt::Debug for ClickHouseConfig {
             .field("connect_timeout", &self.connect_timeout)
             .field("request_timeout", &self.request_timeout)
             .field("async_insert", &self.async_insert)
+            .field("wait_for_async_insert", &self.wait_for_async_insert)
             .field(
                 "async_insert_busy_timeout_ms",
                 &self.async_insert_busy_timeout_ms,
@@ -271,6 +278,11 @@ pub struct ConfigError(
 );
 
 impl ClickHouseConfig {
+    /// Whether a successful write waits for ClickHouse to confirm storage.
+    pub fn confirms_storage(&self) -> bool {
+        !self.async_insert || self.wait_for_async_insert
+    }
+
     /// Checks local configuration without connecting to ClickHouse.
     ///
     /// This validates the endpoint, identifiers, credentials, CA bundle, positive
@@ -594,18 +606,18 @@ impl ClickHouseBatchWriter {
             &self.config.tables.counters,
             &self.config.tables.distributions,
         ];
-        let mut any_committed = false;
+        let mut any_accepted = false;
         for (name, body) in names.into_iter().zip(output.bodies.unwrap()) {
             if body.is_empty() {
                 continue;
             }
             if let Err(mut error) = self.insert(name, body, deadline) {
-                if any_committed {
+                if any_accepted {
                     error.outcome = CommitOutcome::Unknown;
                 }
                 return Err(error.into());
             }
-            any_committed = true;
+            any_accepted = true;
         }
         Ok(())
     }
@@ -736,6 +748,7 @@ impl ClickHouseBatchWriter {
         let remaining =
             check_deadline(deadline, CommitOutcome::NotCommitted)?.min(self.config.request_timeout);
         let query_id = Uuid::new_v4().to_string();
+        let wait_for_async_insert = !is_insert || self.config.confirms_storage();
         let mut request = self
             .client
             .as_ref()
@@ -750,7 +763,10 @@ impl ClickHouseBatchWriter {
                     "async_insert",
                     if self.config.async_insert { "1" } else { "0" },
                 ),
-                ("wait_for_async_insert", "1"),
+                (
+                    "wait_for_async_insert",
+                    if wait_for_async_insert { "1" } else { "0" },
+                ),
                 ("input_format_skip_unknown_fields", "0"),
                 ("input_format_defaults_for_omitted_fields", "1"),
                 ("input_format_allow_errors_num", "0"),
@@ -764,7 +780,11 @@ impl ClickHouseBatchWriter {
             if let Some(ms) = self.config.async_insert_busy_timeout_ms {
                 request = request.query(&[("async_insert_busy_timeout_ms", ms)]);
             }
-            if let Some(seconds) = self.config.wait_for_async_insert_timeout {
+            if let Some(seconds) = self
+                .config
+                .wait_for_async_insert_timeout
+                .filter(|_| wait_for_async_insert)
+            {
                 request = request.query(&[("wait_for_async_insert_timeout", seconds)]);
             }
         }
@@ -787,13 +807,19 @@ impl ClickHouseBatchWriter {
             )
         })?;
         let status = response.status();
-        let matching_id = response
-            .headers()
-            .get("x-clickhouse-query-id")
-            .and_then(|v| v.to_str().ok())
-            == Some(query_id.as_str());
-        let exception = response
-            .headers()
+        let headers = response.headers();
+        let valid_response = match headers.get("x-clickhouse-query-id") {
+            Some(id) => id == query_id.as_str(),
+            // ClickHouse 22.8 omits the query ID when it only queues an INSERT.
+            // Never accept a bare HTTP 200 or an explicitly mismatched ID.
+            None => {
+                !wait_for_async_insert
+                    && headers.contains_key("x-clickhouse-summary")
+                    && headers.contains_key("x-clickhouse-server-display-name")
+                    && !headers.contains_key("x-clickhouse-exception-code")
+            }
+        };
+        let exception = headers
             .get("x-clickhouse-exception-code")
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.parse::<u32>().ok());
@@ -826,7 +852,7 @@ impl ClickHouseBatchWriter {
         }
         if status == reqwest::StatusCode::OK
             && exception.is_none_or(|n| n == 0)
-            && matching_id
+            && valid_response
             && (!is_insert || response_body.iter().all(u8::is_ascii_whitespace))
         {
             return Ok(response_body);
@@ -1190,10 +1216,10 @@ impl Serialize for EncodedRow<'_> {
 
 /// Direct recorder sink that writes one source batch through a group writer.
 ///
-/// Reports [`CompletionBoundary::StorageConfirmed`]. Its [`Sink::write`] performs
-/// one attempt; the recorder owns retries. [`Sink::flush`] checks the deadline
-/// without sending an additional request because writes already wait for server
-/// confirmation. See the [crate example](crate) for recorder setup.
+/// Reports [`CompletionBoundary::StorageConfirmed`] by default and
+/// [`CompletionBoundary::RemoteAccepted`] for async inserts without a flush wait.
+/// [`Sink::write`] performs one attempt. The recorder owns retries. [`Sink::flush`]
+/// only checks its deadline and never forces a server-side flush.
 #[derive(Debug)]
 pub struct ClickHouseSink {
     writer: ClickHouseBatchWriter,
@@ -1215,7 +1241,11 @@ impl ClickHouseSink {
 }
 impl Sink for ClickHouseSink {
     fn completion_boundary(&self) -> CompletionBoundary {
-        CompletionBoundary::StorageConfirmed
+        if self.writer.config().confirms_storage() {
+            CompletionBoundary::StorageConfirmed
+        } else {
+            CompletionBoundary::RemoteAccepted
+        }
     }
     fn write(&mut self, batch: Arc<Batch>, deadline: Instant) -> Result<(), WriteError> {
         self.writer.write_group(&[batch], deadline)

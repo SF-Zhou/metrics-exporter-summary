@@ -85,6 +85,7 @@ struct DatabaseConfig {
     password: Option<String>,
     ca_file: Option<PathBuf>,
     async_insert: bool,
+    wait_for_async_insert: bool,
     async_insert_busy_timeout_ms: Option<u32>,
     wait_for_async_insert_timeout: Option<u32>,
     connect_timeout_ms: u64,
@@ -98,6 +99,7 @@ impl Default for DatabaseConfig {
             password: None,
             ca_file: None,
             async_insert: false,
+            wait_for_async_insert: true,
             async_insert_busy_timeout_ms: None,
             wait_for_async_insert_timeout: None,
             connect_timeout_ms: 2000,
@@ -199,6 +201,7 @@ impl FileConfig {
             connect_timeout: Duration::from_millis(self.clickhouse.connect_timeout_ms),
             request_timeout: Duration::from_millis(self.collector.db_write_timeout_ms),
             async_insert: self.clickhouse.async_insert,
+            wait_for_async_insert: self.clickhouse.wait_for_async_insert,
             async_insert_busy_timeout_ms: self.clickhouse.async_insert_busy_timeout_ms,
             wait_for_async_insert_timeout: self.clickhouse.wait_for_async_insert_timeout,
             max_group_batches: self.collector.group_max_batches,
@@ -234,6 +237,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     config.validate()?;
     let database = config.database()?;
     database.validate()?;
+    if !database.confirms_storage() {
+        if !config.collector.allow_enqueued {
+            return Err(
+                "wait_for_async_insert = false requires collector.allow_enqueued = true".into(),
+            );
+        }
+        tracing::warn!(
+            "wait_for_async_insert = false disables ClickHouseConfirmed ACKs. Later ClickHouse flush failures are invisible to the collector"
+        );
+    }
     if args.check_config {
         println!("configuration valid");
         return Ok(());

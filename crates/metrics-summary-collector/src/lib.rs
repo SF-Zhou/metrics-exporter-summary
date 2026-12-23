@@ -4,7 +4,7 @@
 //! into bounded storage groups, and writes those groups on dedicated operating
 //! system threads. Network tasks run on Tokio; database I/O does not block Tokio
 //! workers. Accepted batches retain their count and byte reservations while
-//! queued, in flight, and retrying, until confirmation or terminal failure.
+//! queued, in flight, and retrying, until writer success or terminal failure.
 //!
 //! # Features and deployment
 //!
@@ -69,7 +69,9 @@
 //! [`AckPolicy::Enqueued`] confirms in-memory ownership; there is no write-ahead
 //! log and a process crash can lose acknowledged work.
 //! [`AckPolicy::ClickHouseConfirmed`] waits for the writer to report storage
-//! success. A confirmation timeout does not cancel accepted work. The sender
+//! success. The collector rejects this policy before admission if any writer
+//! only waits for queue acceptance (`async_insert = true`, `wait_for_async_insert = false`).
+//! A confirmation timeout does not cancel accepted work. The sender
 //! must treat that timeout as an unknown outcome and preserve the batch identity
 //! and content if retrying.
 //!
@@ -174,6 +176,7 @@ pub struct CollectorConfig {
     /// Accept in-memory ownership acknowledgment requests. Default: `true`.
     pub allow_enqueued: bool,
     /// Accept storage confirmation acknowledgment requests. Default: `true`.
+    /// Disabled automatically when any writer cannot confirm storage.
     pub allow_confirmed: bool,
     /// If set, reject batches whose source application differs. Default: `None`.
     /// This is an additional admission check, not a separate authentication identity.
@@ -297,8 +300,14 @@ impl CollectorConfig {
 ///
 /// [`ClickHouseBatchWriter`] implements this trait. Custom implementations can
 /// supply another backend or fault-test collector behavior without a database.
-/// Returning success is treated as storage confirmation for the whole group.
+/// Success reaches the boundary declared by [`Self::confirms_storage`].
 pub trait GroupWriter: Send + 'static {
+    /// Whether success confirms storage for the whole group. This must remain
+    /// constant for the writer's lifetime. Return false for queue acceptance.
+    fn confirms_storage(&self) -> bool {
+        true
+    }
+
     /// Reject incompatible limits before the collector can acknowledge any batch.
     fn validate_config(&self, _config: &CollectorConfig) -> Result<(), ConfigError> {
         Ok(())
@@ -330,6 +339,10 @@ pub trait GroupWriter: Send + 'static {
     }
 }
 impl GroupWriter for ClickHouseBatchWriter {
+    fn confirms_storage(&self) -> bool {
+        self.config().confirms_storage()
+    }
+
     fn validate_config(&self, config: &CollectorConfig) -> Result<(), ConfigError> {
         let database = self.config();
         if database.max_group_batches < config.group_max_batches
@@ -364,6 +377,7 @@ impl GroupWriter for ClickHouseBatchWriter {
 #[derive(Clone, Debug)]
 enum Completion {
     Pending,
+    Submitted,
     Written,
     Dropped { unknown: bool, message: String },
 }
@@ -472,6 +486,7 @@ struct State {
 #[derive(Default)]
 struct Counters {
     accepted: AtomicU64,
+    enqueued: AtomicU64,
     written: AtomicU64,
     dropped: AtomicU64,
     retries: AtomicU64,
@@ -554,6 +569,8 @@ pub struct Diagnostics {
     pub last_confirmed_unix_ms: Option<u64>,
     /// Total batches newly admitted, excluding deduplicated submissions.
     pub accepted_batches: u64,
+    /// Batches successfully submitted without waiting for ClickHouse to flush.
+    pub clickhouse_enqueued_batches: u64,
     /// Total admitted batches whose group was confirmed by its writer.
     pub clickhouse_confirmed_batches: u64,
     /// Total admitted batches reaching terminal failure without confirmation.
@@ -565,13 +582,13 @@ pub struct Diagnostics {
     /// Includes body receive errors after HTTP headers or a TCP frame length.
     /// Excludes connection setup, TCP handshakes and post-admission failures.
     pub rejected_requests: u64,
-    /// Total submissions matched to an existing pending or confirmed batch identity.
+    /// Submissions matched to a pending or successfully delivered batch identity.
     pub duplicate_requests: u64,
     /// Total successfully confirmed storage groups.
     pub inserted_groups: u64,
     /// Total rows in successfully confirmed groups; retries with unknown outcomes can store more.
     pub inserted_rows: u64,
-    /// Current admitted batches awaiting terminal confirmation or failure.
+    /// Current admitted batches awaiting writer success or terminal failure.
     pub pending_batches: usize,
     /// Current estimated model and cached payload bytes for all pending batches.
     pub pending_bytes: usize,
@@ -591,7 +608,8 @@ pub struct Diagnostics {
 ///
 /// Successful delivery requires both [`Self::drained`] and zero
 /// [`Self::dropped_after_acceptance`]. A drained queue alone can include batches
-/// that were dropped after a terminal failure.
+/// that were dropped after a terminal failure. With asynchronous writes that
+/// skip confirmation, draining only waits for ClickHouse to accept the inserts.
 pub struct ShutdownReport {
     /// Whether no accepted batches remain pending at the time of the report.
     pub drained: bool,
@@ -624,10 +642,13 @@ impl Collector {
     /// Returns [`ConfigError`] if configuration or writer limits are incompatible,
     /// credentials are invalid, or a worker thread cannot be started.
     pub fn new(
-        config: CollectorConfig,
+        mut config: CollectorConfig,
         bearer_token: Option<String>,
         writers: Vec<Box<dyn GroupWriter>>,
     ) -> Result<Self, ConfigError> {
+        // Any worker can pick up a batch, including an Enqueued submission
+        // whose duplicate later requests a stronger ACK.
+        config.allow_confirmed &= writers.iter().all(|writer| writer.confirms_storage());
         config.validate()?;
         for writer in &writers {
             writer.validate_config(&config)?;
@@ -710,6 +731,7 @@ impl Collector {
             last_write_error: state.last_write_error.clone(),
             last_confirmed_unix_ms: state.last_confirmed_unix_ms,
             accepted_batches: c.accepted.load(Ordering::Relaxed),
+            clickhouse_enqueued_batches: c.enqueued.load(Ordering::Relaxed),
             clickhouse_confirmed_batches: c.written.load(Ordering::Relaxed),
             dropped_after_acceptance: c.dropped.load(Ordering::Relaxed),
             retries: c.retries.load(Ordering::Relaxed),
@@ -959,6 +981,14 @@ impl Collector {
         loop {
             let current = completion.borrow().clone();
             match current {
+                Completion::Submitted => {
+                    return metrics_summary_protocol::ack(
+                        Some(id),
+                        policy,
+                        Status::Unknown,
+                        "writer did not wait for storage confirmation",
+                    )
+                }
                 Completion::Written => {
                     return metrics_summary_protocol::ack(
                         Some(id),
@@ -1033,6 +1063,7 @@ impl Collector {
     }
 }
 fn worker(shared: &Arc<Shared>, writer: &mut dyn GroupWriter) {
+    let confirms_storage = writer.confirms_storage();
     loop {
         let (mut group, mut rows) = {
             let mut state = shared.state.lock().unwrap();
@@ -1184,7 +1215,8 @@ fn worker(shared: &Arc<Shared>, writer: &mut dyn GroupWriter) {
                 }
             };
             match result {
-                Ok(()) => break Completion::Written,
+                Ok(()) if confirms_storage => break Completion::Written,
+                Ok(()) => break Completion::Submitted,
                 Err(e) => {
                     let reason = record_write_error(shared, &e);
                     unknown |= e.outcome == CommitOutcome::Unknown;
@@ -1298,11 +1330,16 @@ fn finish_group(shared: &Shared, group: &[PreparedBatch], completion: Completion
             Ordering::Relaxed,
         );
     }
-    let success = matches!(completion, Completion::Written);
     let mut state = shared.state.lock().unwrap();
-    if success {
-        state.last_confirmed_unix_ms = Some(unix_ms());
-    }
+    let counter = match completion {
+        Completion::Written => {
+            state.last_confirmed_unix_ms = Some(unix_ms());
+            &shared.counters.written
+        }
+        Completion::Submitted => &shared.counters.enqueued,
+        Completion::Dropped { .. } => &shared.counters.dropped,
+        Completion::Pending => unreachable!("a finished group cannot be pending"),
+    };
     for accepted in group {
         state.pending_batches -= 1;
         state.pending_bytes -= accepted.retained_bytes();
@@ -1310,12 +1347,8 @@ fn finish_group(shared: &Shared, group: &[PreparedBatch], completion: Completion
         state
             .dedup
             .finish(accepted.batch().id, completion.clone(), Instant::now());
-        if success {
-            shared.counters.written.fetch_add(1, Ordering::Relaxed);
-        } else {
-            shared.counters.dropped.fetch_add(1, Ordering::Relaxed);
-        }
     }
+    counter.fetch_add(group.len() as u64, Ordering::Relaxed);
     shared.wake.notify_all();
 }
 

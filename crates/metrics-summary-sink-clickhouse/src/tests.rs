@@ -57,7 +57,7 @@ fn batch() -> Arc<Batch> {
 struct Reply {
     status: u16,
     body: String,
-    matching_id: bool,
+    response_headers: Option<String>,
     response_gate: Option<mpsc::Receiver<()>>,
     disconnect: bool,
 }
@@ -66,7 +66,7 @@ impl Reply {
         Self {
             status: 200,
             body: String::new(),
-            matching_id: true,
+            response_headers: None,
             response_gate: None,
             disconnect: false,
         }
@@ -127,11 +127,9 @@ fn mock(replies: Vec<Reply>) -> (String, mpsc::Receiver<Request>, thread::JoinHa
                 assert!(n > 0);
                 data.extend_from_slice(&b[..n]);
             }
-            let query_id = if reply.matching_id {
-                query["query_id"].clone()
-            } else {
-                "other-request".into()
-            };
+            let headers = reply
+                .response_headers
+                .unwrap_or_else(|| format!("X-ClickHouse-Query-Id: {}\r\n", query["query_id"]));
             let _ = tx.send(Request {
                 query,
                 body: data[header_end..].to_vec(),
@@ -143,7 +141,12 @@ fn mock(replies: Vec<Reply>) -> (String, mpsc::Receiver<Request>, thread::JoinHa
             if reply.disconnect {
                 continue;
             }
-            let response = format!("HTTP/1.1 {} Test\r\nContent-Length: {}\r\nX-ClickHouse-Query-Id: {}\r\nConnection: close\r\n\r\n{}", reply.status, reply.body.len(), query_id, reply.body);
+            let response = format!(
+                "HTTP/1.1 {} Test\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n{}",
+                reply.status,
+                reply.body.len(),
+                reply.body
+            );
             let _ = stream.write_all(response.as_bytes());
         }
     });
@@ -305,44 +308,117 @@ fn json_rows(request: &Request) -> Vec<serde_json::Value> {
 }
 
 #[test]
-fn async_timeouts_are_independent_and_only_sent_on_async_inserts() {
-    for (enabled, busy_ms, wait_seconds) in [
-        (true, None, None),
-        (true, Some(80), None),
-        (true, None, Some(2)),
-        (true, Some(80), Some(2)),
-        (false, Some(80), Some(2)),
+fn async_insert_settings_match_the_completion_boundary() {
+    assert!(ClickHouseConfig::default().wait_for_async_insert);
+    for (enabled, wait, busy_ms, wait_seconds) in [
+        (true, true, None, None),
+        (true, true, Some(80), None),
+        (true, true, None, Some(2)),
+        (true, true, Some(80), Some(2)),
+        (true, false, Some(80), Some(2)),
+        (false, true, Some(80), Some(2)),
+        (false, false, Some(80), Some(2)),
     ] {
         let (endpoint, rx, server) = mock(vec![
             Reply::error(200, &schema(&[])),
             Reply::success(),
             Reply::success(),
         ]);
-        let mut writer = ClickHouseBatchWriter::new(ClickHouseConfig {
+        let mut sink = ClickHouseSink::new(ClickHouseConfig {
             endpoint,
             async_insert: enabled,
+            wait_for_async_insert: wait,
             async_insert_busy_timeout_ms: busy_ms,
             wait_for_async_insert_timeout: wait_seconds,
             ..Default::default()
         })
         .unwrap();
-        writer.write_group(&[batch()], deadline()).unwrap();
+        let expected = if enabled && !wait {
+            CompletionBoundary::RemoteAccepted
+        } else {
+            CompletionBoundary::StorageConfirmed
+        };
+        assert_eq!(sink.completion_boundary(), expected);
+        sink.write(batch(), deadline()).unwrap();
+        sink.flush(deadline()).unwrap();
         server.join().unwrap();
         let requests: Vec<_> = rx.try_iter().collect();
         assert_eq!(requests.len(), 3);
         for (index, request) in requests.iter().enumerate() {
-            let apply = enabled && index != 0; // The first request reads system.columns.
-            for (key, value) in [
-                ("async_insert_busy_timeout_ms", busy_ms),
-                ("wait_for_async_insert_timeout", wait_seconds),
-            ] {
+            let async_insert = enabled && index != 0; // The first request reads system.columns.
+            if index != 0 {
                 assert_eq!(
-                    request.query.get(key).cloned(),
-                    value.filter(|_| apply).map(|n| n.to_string()),
+                    request.query["async_insert"],
+                    if enabled { "1" } else { "0" }
                 );
             }
+            assert_eq!(
+                request.query["wait_for_async_insert"],
+                if async_insert && !wait { "0" } else { "1" }
+            );
+            assert_eq!(
+                request.query.get("async_insert_busy_timeout_ms").cloned(),
+                busy_ms.filter(|_| async_insert).map(|n| n.to_string()),
+            );
+            assert_eq!(
+                request.query.get("wait_for_async_insert_timeout").cloned(),
+                wait_seconds
+                    .filter(|_| async_insert && wait)
+                    .map(|n| n.to_string()),
+            );
         }
     }
+}
+
+#[test]
+fn clickhouse_22_8_can_omit_the_query_id_only_when_queueing_an_insert() {
+    let legacy = "X-ClickHouse-Summary: {\"written_rows\":\"0\"}\r\nX-ClickHouse-Server-Display-Name: test\r\n";
+    for (wait, headers, body, ok) in [
+        (false, legacy.to_owned(), "", true),
+        (true, legacy.to_owned(), "", false),
+        (false, String::new(), "", false),
+        (
+            false,
+            format!("{legacy}X-ClickHouse-Query-Id: wrong\r\n"),
+            "",
+            false,
+        ),
+        (
+            false,
+            format!("{legacy}X-ClickHouse-Exception-Code: 60\r\n"),
+            "",
+            false,
+        ),
+        (false, legacy.to_owned(), "Code: 60. missing table", false),
+    ] {
+        let (endpoint, _, server) = mock(vec![Reply {
+            response_headers: Some(headers),
+            body: body.into(),
+            ..Reply::success()
+        }]);
+        let mut writer = writer(endpoint);
+        writer.config.async_insert = true;
+        writer.config.wait_for_async_insert = wait;
+        let result = writer.insert("counters", b"{}\n".to_vec(), deadline());
+        assert_eq!(result.is_ok(), ok, "{result:?}");
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn async_inserts_without_waiting_still_report_immediate_errors() {
+    let (endpoint, rx, server) = mock(vec![
+        Reply::success(),
+        Reply::error(500, "Code: 60. DB::Exception: missing table"),
+    ]);
+    let mut writer = writer(endpoint);
+    writer.config.async_insert = true;
+    writer.config.wait_for_async_insert = false;
+    let error = writer.write_group(&[batch()], deadline()).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Permanent);
+    assert_eq!(error.outcome, CommitOutcome::Unknown);
+    server.join().unwrap();
+    assert_eq!(rx.try_iter().count(), 2);
 }
 
 #[test]
@@ -725,7 +801,7 @@ fn partial_success_and_late_http_errors_never_report_not_committed() {
     for reply in [
         Reply::error(200, "Code: 159. timeout"),
         Reply {
-            matching_id: false,
+            response_headers: Some("X-ClickHouse-Query-Id: other-request\r\n".into()),
             ..Reply::success()
         },
         Reply::error(200, &"a".repeat(MAX_RESPONSE_BYTES + 1)),
