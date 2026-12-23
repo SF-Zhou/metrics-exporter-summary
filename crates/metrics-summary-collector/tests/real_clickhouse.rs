@@ -62,10 +62,9 @@ fn remote(endpoint: Endpoint, policy: AckPolicy) -> RemoteSink {
     config.ack_policy = policy;
     config.bearer_token = Some("local-integration-test-token".into());
     config.request_timeout = Duration::from_secs(10);
-    config.tls_ca_pem = std::env::var_os("METRICS_COLLECTOR_CA_FILE")
-        .map(metrics_summary_sink_clickhouse::read_ca_bundle)
-        .transpose()
-        .unwrap();
+    if matches!(&config.endpoint, Endpoint::Http(url) if url.starts_with("https://")) {
+        config.ca_file = std::env::var_os("METRICS_COLLECTOR_CA_FILE").map(Into::into);
+    }
     RemoteSink::new(config).unwrap()
 }
 

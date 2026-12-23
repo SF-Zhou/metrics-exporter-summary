@@ -64,14 +64,15 @@
 #![warn(missing_docs)]
 
 use metrics_summary_core::{
-    Batch, BatchId, CommitOutcome, CompletionBoundary, ErrorKind, Sink, ValidationLimits,
-    WriteError,
+    Batch, BatchId, BuiltSink, CommitOutcome, CompletionBoundary, ErrorKind, Sink, SinkFactory,
+    ValidationLimits, WriteError,
 };
 use parking_lot::Mutex;
 use std::{collections::VecDeque, fmt, sync::Arc, time::Instant};
 
 /// Simultaneous limits for complete snapshots held by the internal ring.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Retention {
     /// Maximum number of retained complete snapshots; must be nonzero.
     pub max_snapshots: usize,
@@ -321,6 +322,16 @@ impl MemorySink {
             },
             SnapshotReader { shared },
         ))
+    }
+}
+
+impl SinkFactory for Retention {
+    type Handle = SnapshotReader;
+    type Error = ConfigError;
+
+    fn build(self, validation: &ValidationLimits) -> Result<BuiltSink<Self::Handle>, Self::Error> {
+        let (sink, reader) = MemorySink::with_validation_limits(self, validation.clone())?;
+        Ok((Box::new(sink), reader))
     }
 }
 

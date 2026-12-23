@@ -16,7 +16,8 @@ and exports the count, sum, exact minimum and maximum, and estimates of p50,
 p90, p95 and p99.
 
 [Quick start](#quick-start) · [HTTP example](#instrument-an-http-service) ·
-[Choose a sink](#choose-a-sink) · [Deployment](#deploy-with-clickhouse) ·
+[Choose a sink](#choose-a-sink) · [File configuration](#configure-the-exporter-from-a-file) ·
+[Deployment](#deploy-with-clickhouse) ·
 [Benchmarks](docs/BENCHMARKS.md) · [Changelog](CHANGELOG.md)
 
 ## Quick start
@@ -133,13 +134,14 @@ For the cost of collection itself, read `control.diagnostics().last_collection_n
 
 ## Choose a sink
 
-Pass the sink to `Builder::build`. The same instrumentation works with all three.
+Select a destination in [one configuration file](#configure-the-exporter-from-a-file)
+or pass a sink to `Builder::build`. The same instrumentation works with all three.
 
 | Sink | When delivery succeeds | Example |
 | --- | --- | --- |
 | [`MemorySink`](https://docs.rs/metrics-summary-sink-memory) | The snapshot is available in a bounded in-process history. | [Read individual batches](crates/metrics-exporter-summary/examples/memory.rs) |
-| [`ClickHouseSink`](https://docs.rs/metrics-summary-sink-clickhouse) | ClickHouse has confirmed all inserts (default) or [accepted them into its async buffer](deploy/collector/README.md#clickhouse-async-inserts) when waiting is disabled. | [Write directly](crates/metrics-summary-sink-clickhouse/examples/direct.rs) |
-| [`RemoteSink`](https://docs.rs/metrics-summary-sink-remote) | The collector has accepted the batch in memory (`Enqueued`, default) or confirmed all inserts (`ClickHouseConfirmed`). | [Send to a collector](crates/metrics-summary-sink-remote/examples/remote.rs), [demo service](crates/metrics-summary-sink-remote/examples/collector_demo.rs) |
+| [`ClickHouseSink`](https://docs.rs/metrics-summary-sink-clickhouse) | ClickHouse has confirmed all inserts (default) or [accepted them into its async buffer](deploy/collector/README.md#clickhouse-async-inserts) when waiting is disabled. | [Write directly](crates/metrics-exporter-summary/examples/direct.rs) |
+| [`RemoteSink`](https://docs.rs/metrics-summary-sink-remote) | The collector has accepted the batch in memory (`Enqueued`, default) or confirmed all inserts (`ClickHouseConfirmed`). | [Send to a collector](crates/metrics-exporter-summary/examples/remote.rs), [demo service](crates/metrics-exporter-summary/examples/collector_demo.rs) |
 
 Stop producers before calling `control.shutdown_default()`. It collects the final
 window and waits for delivery. Both shutdown and flush block, so run them off
@@ -151,6 +153,98 @@ Queues are bounded and have no write-ahead log. A full recorder queue drops the
 new batch. Crashes and exhausted retries can lose data. A timeout can leave the
 write outcome unknown, so retries can duplicate rows. Inserts into the two
 ClickHouse tables can succeed independently.
+
+## Configure the exporter from a file
+
+`ExporterConfig` is available in this checkout and will ship after rc.3.
+Deserialize it with your application's Serde format, or embed it as a field
+in a larger config. For TOML, add `toml` to the application.
+
+The exporter enables only `memory` by default. Enable the `collector` or
+`clickhouse` Cargo feature for the corresponding network sink. Enable `sinks`
+to switch among all three by editing `sink.type` without recompiling.
+Deserialization rejects a destination that the binary does not include.
+
+```toml
+application = "checkout"
+instance = "worker-1"
+
+[recorder]
+collect_interval = "1s"
+
+[sink]
+type = "memory"
+max_snapshots = 60
+```
+
+```rust
+use metrics_exporter_summary::{metrics, ExporterConfig, SinkHandle};
+
+let config: ExporterConfig = toml::from_str(&std::fs::read_to_string("exporter.toml")?)
+    .map_err(|_| "invalid exporter configuration")?;
+let exporter = config.build()?;
+exporter.recorder.install()?;
+metrics::counter!("orders").increment(1);
+// Stop producers before shutdown.
+let report = exporter.control.shutdown_default()?;
+assert!(report.is_success());
+if let SinkHandle::Memory(reader) = exporter.sink_handle {
+    let batch = reader.get(report.target)?;
+    println!("{:?}", batch.rows);
+}
+```
+
+To send to a collector, replace the entire `[sink]` section. For framed TCP,
+use a numeric address such as `tcp://127.0.0.1:9091`. Use `clickhouse_confirmed`
+only when the collector supports confirmed writes.
+
+```toml
+[sink]
+type = "collector"
+endpoint = "http://127.0.0.1:9091/v1/batches"
+bearer_token = "replace-with-collector-token"
+ack_policy = "enqueued"
+```
+
+For direct inserts, use the ClickHouse HTTP(S) endpoint. Set
+`wait_for_async_insert = false` only if you accept the risk of silent loss
+after ClickHouse queues an async insert.
+
+```toml
+[sink]
+type = "clickhouse"
+endpoint = "http://127.0.0.1:8123"
+database = "metrics_summary"
+async_insert = true
+wait_for_async_insert = true
+```
+
+Omit `hostname` to discover it at startup. Omit `[recorder]` for the defaults,
+or set `collect_interval = "off"` for manual collection. Both network sinks
+accept `connect_timeout`, `request_timeout`, `max_encoded_bytes` and an HTTPS
+`ca_file`. The recorder's write deadline still caps each attempt.
+The exporter uses the credentials supplied in its configuration. Serialization
+includes those values, so protect files and avoid logging raw parser errors.
+
+Run the [example](crates/metrics-exporter-summary/examples/configured.rs)
+with the [sample file](crates/metrics-exporter-summary/examples/exporter.toml)
+from the workspace root.
+
+```sh
+cargo run -p metrics-exporter-summary --features sinks --example configured -- \
+  crates/metrics-exporter-summary/examples/exporter.toml
+```
+
+If the destination is fixed, use its configuration type directly. For example,
+`ExporterConfig<Retention>` takes a `[sink]` table without `type` and returns
+a `SnapshotReader` in `exporter.sink_handle`.
+
+For a custom destination, implement `SinkFactory` on a Serde configuration
+type and deserialize `ExporterConfig<MyConfig>`. The
+[channel sink test](crates/metrics-exporter-summary/tests/custom_sink.rs)
+shows how to define the `[sink]` fields and return a typed handle through
+the same `config.build()?` call. Use `default-features = false` to omit
+all built-in sinks.
 
 ## Deploy with ClickHouse
 
@@ -202,12 +296,12 @@ its corresponding setting. The collector logs overrides without printing values.
 For encrypted transport, terminate TLS at an HTTPS proxy or a TCP tunnel.
 
 To send sample metrics to a running collector, export `METRICS_COLLECTOR_TOKEN`
-in the client shell and run the [demo](crates/metrics-summary-sink-remote/examples/collector_demo.rs)
+in the client shell and run the [demo](crates/metrics-exporter-summary/examples/collector_demo.rs)
 from the workspace root. It uses `AckPolicy::Enqueued` and the sample ClickHouse schema.
 
 ```sh
 METRICS_COLLECTOR_URL=http://127.0.0.1:9091/v1/batches \
-  cargo run -p metrics-summary-sink-remote --example collector_demo
+  cargo run -p metrics-exporter-summary --features collector --example collector_demo
 ```
 
 The default `foldhash` feature assumes trusted batch producers. For untrusted

@@ -121,7 +121,20 @@ impl Source {
         application: impl Into<String>,
         instance: impl Into<String>,
     ) -> Result<Self, ValidationError> {
-        let hostname = hostname::get()
+        let source = Self {
+            application: application.into(),
+            instance: instance.into(),
+            hostname: Self::discover_hostname()?,
+            attributes: BTreeMap::new(),
+        };
+        source.validate(&ValidationLimits::default())?;
+        Ok(source)
+    }
+
+    /// Reads the OS host name as UTF-8. Validate the full source with the
+    /// recorder's limits after filling in application and instance metadata.
+    pub fn discover_hostname() -> Result<String, ValidationError> {
+        hostname::get()
             .map_err(|error| {
                 ValidationError::new(
                     "source.hostname",
@@ -129,15 +142,7 @@ impl Source {
                 )
             })?
             .into_string()
-            .map_err(|_| ValidationError::new("source.hostname", "hostname is not valid UTF-8"))?;
-        let source = Self {
-            application: application.into(),
-            instance: instance.into(),
-            hostname,
-            attributes: BTreeMap::new(),
-        };
-        source.validate(&ValidationLimits::default())?;
-        Ok(source)
+            .map_err(|_| ValidationError::new("source.hostname", "hostname is not valid UTF-8"))
     }
 
     /// Conservative estimate of owned memory, including string capacity and map nodes.
@@ -725,6 +730,24 @@ impl fmt::Display for WriteError {
     }
 }
 impl std::error::Error for WriteError {}
+
+/// A destination ready to be moved to the writer and its application-side handle.
+pub type BuiltSink<H> = (Box<dyn Sink>, H);
+
+/// Constructs a writer-owned [`Sink`] from its settings.
+///
+/// Implement this on the destination's configuration type to use it with the
+/// exporter's generic configuration. Serialization is optional. The recorder
+/// passes its limits here so the writer can validate the same batches.
+pub trait SinkFactory {
+    /// Application-side state, such as a snapshot reader, or `()` if unused.
+    type Handle;
+    /// Construction failure. Keep credentials out of its display message.
+    type Error: fmt::Display;
+
+    /// Builds the sink and the handle returned to the application.
+    fn build(self, validation: &ValidationLimits) -> Result<BuiltSink<Self::Handle>, Self::Error>;
+}
 
 /// Synchronous, writer-owned destination for complete immutable batches.
 ///

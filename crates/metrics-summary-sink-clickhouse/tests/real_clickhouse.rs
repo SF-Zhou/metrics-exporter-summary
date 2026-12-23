@@ -165,6 +165,12 @@ fn actual_server_schema_precision_direct_group_retry_async_and_partial_failure()
             .unwrap();
         let mut missing_root = database.config(false);
         missing_root.tls_ca_pem = None;
+        let mut from_file = missing_root.clone();
+        from_file.ca_file = std::env::var_os("METRICS_CLICKHOUSE_CA_FILE").map(Into::into);
+        ClickHouseBatchWriter::new(from_file)
+            .unwrap()
+            .verify_schema(deadline())
+            .unwrap();
         assert!(
             ClickHouseBatchWriter::new(missing_root)
                 .unwrap()

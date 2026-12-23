@@ -4,6 +4,26 @@ All seven crates in this workspace share a release version.
 
 ## Unreleased
 
+### Added
+
+- Deserialize one `ExporterConfig` to select memory, collector or direct
+  ClickHouse delivery. The [TOML example](crates/metrics-exporter-summary/examples/exporter.toml)
+  covers all three. Recorder `Config` also supports Serde on its own.
+- Implement `SinkFactory` on a custom configuration type to use
+  `ExporterConfig<MyConfig>` and return a typed handle in `exporter.sink_handle`.
+
+### Changed
+
+- The exporter now includes the `memory` sink by default. Enable `collector`
+  or `clickhouse` individually, or `sinks` for all three. Disable default
+  features to build without any built-in sink dependencies.
+- Add `ca_file: None` to complete `RemoteConfig` and `ClickHouseConfig`
+  struct literals. Use `ca_file` for a PEM bundle on disk or `tls_ca_pem`
+  for bytes supplied from Rust. Only the file path is serialized.
+- The network examples moved to `metrics-exporter-summary`. Run
+  `cargo run -p metrics-exporter-summary --features clickhouse --example direct`
+  for direct inserts. Use `--features collector` for `remote` and `collector_demo`.
+
 ## 0.1.0-rc.3
 
 ### Upgrading from 0.1.0-rc.2
@@ -27,7 +47,7 @@ MessagePack wire version 1 are unchanged.
 
 ### Added
 
-- The [collector demo](crates/metrics-summary-sink-remote/examples/collector_demo.rs)
+- The [collector demo](crates/metrics-exporter-summary/examples/collector_demo.rs)
   sends a counter, a gauge and a histogram over HTTP or framed TCP.
 - With `async_insert = true`, set `[clickhouse].wait_for_async_insert = false` to
   return after ClickHouse accepts each INSERT into its buffer. This disables

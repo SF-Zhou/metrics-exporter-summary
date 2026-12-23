@@ -5,6 +5,11 @@
 //! version implemented by this recorder; cache its metric handles after installing
 //! the recorder with [`SummaryRecorder::install`].
 //!
+//! Use [`ExporterConfig`] to select an output from a Serde configuration.
+//! The `memory` feature is enabled by default. Enable `collector` or `clickhouse`
+//! for network delivery, or `sinks` for all three. Custom [`SinkFactory`] types
+//! and [`Builder::build`] work with all default features disabled.
+//!
 //! The local registry and sampler always use foldhash. Use trusted metric
 //! names and bounded label values, such as route templates for HTTP requests.
 //!
@@ -128,12 +133,14 @@
 //! [RemoteSink]: https://docs.rs/metrics-summary-sink-remote/latest/metrics_summary_sink_remote/struct.RemoteSink.html
 
 #![warn(missing_docs)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod clock;
 mod compression;
 mod config;
 mod control;
 mod diagnostics;
+mod exporter;
 mod histogram;
 mod operation;
 mod registry;
@@ -145,10 +152,17 @@ pub use clock::{Clock, SystemClock};
 pub use config::{BuildError, Config};
 pub use control::{Control, ControlError, FlushReport, Lifecycle};
 pub use diagnostics::{DiagnosticsSnapshot, LastWriteError};
+pub use exporter::{Exporter, ExporterConfig, SinkConfig, SinkHandle};
 pub use metrics_summary_core::{
-    Batch, BatchData, BatchId, CompletionBoundary, Labels, MetricKind, MetricValue, Row, Sink,
-    Source, ValidationLimits,
+    Batch, BatchData, BatchId, BuiltSink, CommitOutcome, CompletionBoundary, ErrorKind, Labels,
+    MetricKind, MetricValue, Row, Sink, SinkFactory, Source, ValidationLimits, WriteError,
 };
+#[cfg(feature = "clickhouse")]
+pub use metrics_summary_sink_clickhouse::{ClickHouseConfig, TableNames};
+#[cfg(feature = "memory")]
+pub use metrics_summary_sink_memory::{Retention, SnapshotReader};
+#[cfg(feature = "collector")]
+pub use metrics_summary_sink_remote::{AckPolicy, Endpoint, RemoteConfig};
 pub use operation::{OperationGuard, OperationMetrics, RegistrationError};
 pub use registry::{Builder, MetricHandle, SummaryRecorder};
 

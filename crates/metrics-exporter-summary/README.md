@@ -21,6 +21,20 @@ for the registry and duplicate checks during collection. Normalize untrusted
 values before using them in metric names or labels. For example, record a route
 template instead of a raw request path.
 
+Deserialize `ExporterConfig` with Serde and call `config.build()?` to create
+a recorder, a control handle and a sink-specific handle. The default `memory`
+feature exposes a `SinkHandle::Memory(reader)` in `exporter.sink_handle`. Enable the
+`collector` or `clickhouse` feature to add a network sink, or `sinks` to
+select any of the three at runtime through `sink.type`. See the
+[TOML template](https://github.com/SF-Zhou/metrics-exporter-summary/blob/main/crates/metrics-exporter-summary/examples/exporter.toml)
+and [runnable example](https://github.com/SF-Zhou/metrics-exporter-summary/blob/main/crates/metrics-exporter-summary/examples/configured.rs).
+Serialized configurations include any credentials. Keep them private.
+
+For a custom sink, implement `SinkFactory` on your configuration type and
+deserialize `ExporterConfig<MyConfig>`, or pass a sink directly to
+`Builder::build`. Both work with `default-features = false` to omit all
+built-in sink dependencies.
+
 Run the HTTP server example with:
 
 ```sh

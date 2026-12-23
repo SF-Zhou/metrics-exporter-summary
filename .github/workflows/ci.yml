@@ -28,6 +28,13 @@ jobs:
         run: cargo +stable fmt --all -- --check
       - name: Tests
         run: cargo +"$RUST_TOOLCHAIN" test --workspace --all-features --locked
+      - name: Test exporter configurations with zero or one built-in sink
+        if: matrix.rust == 'stable'
+        run: |
+          for features in "" memory collector clickhouse; do
+            cargo +stable test -p metrics-exporter-summary --locked --no-default-features \
+              --features "$features" --test exporter_config --test configured_collector --test custom_sink
+          done
       - name: Standard hashing for incoming batches with local self-metrics
         run: |
           cargo +"$RUST_TOOLCHAIN" tree -p metrics-summary-collector --no-default-features --features self-metrics \

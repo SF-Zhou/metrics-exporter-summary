@@ -18,6 +18,7 @@ foldhash = ["metrics-summary-core/foldhash"]
 
 [dependencies]
 metrics-summary-core.workspace = true
+serde.workspace = true
 parking_lot.workspace = true
 
 [dev-dependencies]

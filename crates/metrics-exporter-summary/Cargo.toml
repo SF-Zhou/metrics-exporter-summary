@@ -11,9 +11,22 @@ documentation = "https://docs.rs/metrics-exporter-summary"
 
 [package.metadata.docs.rs]
 all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[features]
+default = ["memory"]
+memory = ["dep:metrics-summary-sink-memory"]
+collector = ["dep:metrics-summary-sink-remote"]
+clickhouse = ["dep:metrics-summary-sink-clickhouse"]
+sinks = ["memory", "collector", "clickhouse"]
 
 [dependencies]
 metrics-summary-core = { workspace = true, features = ["recorder"] }
+metrics-summary-sink-memory = { workspace = true, optional = true }
+metrics-summary-sink-remote = { workspace = true, optional = true }
+metrics-summary-sink-clickhouse = { workspace = true, optional = true }
+serde.workspace = true
+humantime-serde.workspace = true
 metrics.workspace = true
 tdigest.workspace = true
 parking_lot.workspace = true
@@ -25,13 +38,27 @@ thiserror.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
+metrics-summary-protocol.workspace = true
 metrics-summary-sink-memory.workspace = true
+toml.workspace = true
 serde_json.workspace = true
 assert_no_alloc.workspace = true
 tokio.workspace = true
 
 [lints]
 workspace = true
+
+[[example]]
+name = "direct"
+required-features = ["clickhouse"]
+
+[[example]]
+name = "remote"
+required-features = ["collector"]
+
+[[example]]
+name = "collector_demo"
+required-features = ["collector"]
 
 [[bench]]
 name = "recording"

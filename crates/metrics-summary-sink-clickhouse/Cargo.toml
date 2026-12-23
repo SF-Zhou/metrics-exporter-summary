@@ -17,6 +17,7 @@ default = ["foldhash"]
 foldhash = ["metrics-summary-core/foldhash"]
 
 [dependencies]
+humantime-serde.workspace = true
 metrics-summary-core.workspace = true
 reqwest.workspace = true
 serde.workspace = true
@@ -24,9 +25,6 @@ serde_json.workspace = true
 uuid.workspace = true
 url.workspace = true
 thiserror.workspace = true
-
-[dev-dependencies]
-metrics-exporter-summary.workspace = true
 
 [lints]
 workspace = true

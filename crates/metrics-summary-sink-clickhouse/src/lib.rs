@@ -16,42 +16,28 @@
 //! access and permission to inspect the required metadata.
 //!
 //! ```no_run
-//! use metrics_exporter_summary::{metrics, Builder};
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! use metrics_summary_sink_clickhouse::{ClickHouseConfig, ClickHouseSink};
-//! use std::{error::Error, time::Duration};
 //!
-//! fn main() -> Result<(), Box<dyn Error>> {
-//!     let sink = ClickHouseSink::new(ClickHouseConfig {
-//!         endpoint: "http://127.0.0.1:8123".into(),
-//!         database: "metrics".into(), // Must match your provisioned tables.
-//!         username: std::env::var("METRICS_CLICKHOUSE_USER").ok(),
-//!         password: std::env::var("METRICS_CLICKHOUSE_PASSWORD").ok(),
-//!         ..ClickHouseConfig::default()
-//!     })?;
-//!     // The default recorder collects every second on a background thread.
-//!     // `host` is discovered from the OS; `instance` identifies this process.
-//!     let (recorder, control) =
-//!         Builder::for_service("api", format!("pid-{}", std::process::id()))?
-//!             .build(sink)?;
-//!     metrics::with_local_recorder(&recorder, || {
-//!         metrics::counter!("api.requests", "tag" => "read").increment(1);
-//!         metrics::gauge!("api.inflight").set(1.0); // Integer-valued gauge.
-//!         metrics::histogram!("api.latency", "tag" => "read").record(750_000.0);
-//!     });
-//!     // Stop producing metrics, then collect and wait for the final write.
-//!     let report = control.shutdown(Duration::from_secs(35))?;
-//!     if !report.is_success() {
-//!         return Err(format!("metrics delivery incomplete: {report:?}").into());
-//!     }
-//!     Ok(())
-//! }
+//! let sink = ClickHouseSink::new(ClickHouseConfig {
+//!     endpoint: "http://127.0.0.1:8123".into(),
+//!     database: "metrics_summary".into(), // Must match your provisioned tables.
+//!     username: std::env::var("METRICS_CLICKHOUSE_USER").ok(),
+//!     password: std::env::var("METRICS_CLICKHOUSE_PASSWORD").ok(),
+//!     ..ClickHouseConfig::default()
+//! })?;
+//! # let _ = sink;
+//! # Ok(())
+//! # }
 //! ```
 //!
+//! Pass the sink to `metrics_exporter_summary::Builder::for_service(application, instance)?.build(sink)`.
+//! The recorder discovers the OS hostname and collects every second by default.
 //! `with_local_recorder` scopes instrumentation to the calling thread. A server
 //! can instead install the recorder globally with `recorder.install()?` before
 //! starting its workers. Retain the control handle and inspect its shutdown
 //! report to observe delivery failures. See the
-//! [complete direct example](https://github.com/SF-Zhou/metrics-exporter-summary/blob/main/crates/metrics-summary-sink-clickhouse/examples/direct.rs)
+//! [complete direct example](https://github.com/SF-Zhou/metrics-exporter-summary/blob/main/crates/metrics-exporter-summary/examples/direct.rs)
 //! for environment-based endpoint and private-CA configuration.
 //!
 //! # Stored values and labels
@@ -114,8 +100,8 @@
 #![warn(missing_docs)]
 
 use metrics_summary_core::{
-    Batch, BatchId, CommitOutcome, CompletionBoundary, ErrorKind, MetricValue, Row, Sink,
-    ValidationLimits, WriteError,
+    Batch, BatchId, BuiltSink, CommitOutcome, CompletionBoundary, ErrorKind, MetricValue, Row,
+    Sink, SinkFactory, ValidationLimits, WriteError,
 };
 use reqwest::blocking::Client;
 use serde::{ser::SerializeMap, Deserialize, Serialize, Serializer};
@@ -123,6 +109,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     io::{self, Read, Write},
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -137,7 +124,8 @@ const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 ///
 /// Each name must start with an ASCII letter or underscore, contain only ASCII
 /// letters, digits, or underscores, and be at most 128 bytes long.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct TableNames {
     /// Table for counter deltas and gauge snapshots. Defaults to `"counters"`.
     pub counters: String,
@@ -161,7 +149,14 @@ impl Default for TableNames {
 /// and temporary label maps require additional memory. All group and encoding
 /// limits must be positive. HTTPS uses the standard trusted roots supplied by
 /// rustls; redirects are disabled. Debug output redacts credentials and endpoint.
-#[derive(Clone)]
+///
+/// Serde uses the same defaults as [`Self::default`] and accepts durations
+/// such as `"250ms"` and `"5s"`. Serialized output includes credentials.
+/// The exporter uses [`SinkFactory`] to bind the recorder's validation limits
+/// and write a single batch per group. Group limits, validation limits and
+/// in-memory CA bytes are programmatic settings excluded from Serde.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct ClickHouseConfig {
     /// Absolute HTTP(S) URL, defaulting to `"http://127.0.0.1:8123"`.
     /// URL credentials, query parameters, and fragments are forbidden.
@@ -176,17 +171,24 @@ pub struct ClickHouseConfig {
     /// HTTP Basic authentication password. Defaults to `None`.
     /// Requires a username and must not contain CR or LF.
     pub password: Option<String>,
+    /// Additional PEM roots for HTTPS, loaded during validation or construction.
+    /// Relative paths use the working directory. Cannot be combined with
+    /// [`Self::tls_ca_pem`]. See [`read_ca_bundle`] for size and certificate limits.
+    pub ca_file: Option<PathBuf>,
     /// Additional PEM roots for private PKI, at most 1 MiB and 32 certificates.
     /// Defaults to `None`; a supplied bundle must be nonempty. Server name and
     /// certificate verification always remain enabled. See [`read_ca_bundle`].
+    #[serde(skip)]
     pub tls_ca_pem: Option<Vec<u8>>,
     /// Destination tables. Defaults to [`TableNames::default`].
     pub tables: TableNames,
     /// Connection timeout, defaulting to 2 seconds. Must be in `(0, 1 hour]`.
+    #[serde(with = "humantime_serde")]
     pub connect_timeout: Duration,
     /// Per-request timeout, defaulting to 10 seconds. Must be in `(0, 1 hour]`.
     /// Each request also uses the remaining caller-supplied operation deadline,
     /// taking whichever timeout is shorter.
+    #[serde(with = "humantime_serde")]
     pub request_timeout: Duration,
     /// Enables server-side asynchronous insertion. Defaults to `false`.
     pub async_insert: bool,
@@ -201,11 +203,14 @@ pub struct ClickHouseConfig {
     /// does not extend the caller's write deadline.
     pub wait_for_async_insert_timeout: Option<u32>,
     /// Maximum batches in one write group. Defaults to 256.
+    #[serde(skip)]
     pub max_group_batches: usize,
     /// Maximum sum of [`Batch::estimated_bytes`] in one group, in bytes.
     /// Defaults to 32 MiB; HTTP encoding is charged separately.
+    #[serde(skip)]
     pub max_group_bytes: usize,
     /// Maximum total rows across all batches in a group. Defaults to 100,000.
+    #[serde(skip)]
     pub max_group_rows: usize,
     /// Maximum total JSONEachRow bytes across both INSERT bodies, including
     /// newlines. Defaults to 64 MiB; vector allocation may reserve extra capacity.
@@ -213,6 +218,7 @@ pub struct ClickHouseConfig {
     /// Per-batch model and label size bounds.
     /// Defaults to [`ValidationLimits::default`]. Provision matching string
     /// columns for every label used by rows sent to each table.
+    #[serde(skip)]
     pub validation_limits: ValidationLimits,
 }
 
@@ -223,6 +229,7 @@ impl Default for ClickHouseConfig {
             database: "metrics_summary".into(),
             username: None,
             password: None,
+            ca_file: None,
             tls_ca_pem: None,
             tables: TableNames::default(),
             connect_timeout: Duration::from_secs(2),
@@ -246,7 +253,10 @@ impl fmt::Debug for ClickHouseConfig {
             .field("endpoint", &"[configured]")
             .field("database", &self.database)
             .field("credentials", &"[redacted]")
-            .field("custom_tls_roots", &self.tls_ca_pem.is_some())
+            .field(
+                "custom_tls_roots",
+                &(self.ca_file.is_some() || self.tls_ca_pem.is_some()),
+            )
             .field("tables", &self.tables)
             .field("connect_timeout", &self.connect_timeout)
             .field("request_timeout", &self.request_timeout)
@@ -289,12 +299,13 @@ impl ClickHouseConfig {
     /// bounds, and timeouts. It does not check server reachability or deployed
     /// columns; use [`ClickHouseBatchWriter::verify_schema`] for that check.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        self.validated_connection().map(|_| ())
+    }
+
+    fn validated_connection(&self) -> Result<(Url, Vec<reqwest::Certificate>), ConfigError> {
         self.validation_limits
             .validate()
             .map_err(|_| ConfigError("invalid validation limits"))?;
-        if let Some(pem) = &self.tls_ca_pem {
-            parse_ca_bundle(pem)?;
-        }
         let endpoint = Url::parse(&self.endpoint)
             .map_err(|_| ConfigError("endpoint must be an absolute HTTP(S) URL"))?;
         if !matches!(endpoint.scheme(), "http" | "https")
@@ -360,7 +371,36 @@ impl ClickHouseConfig {
         {
             return Err(ConfigError("group and encoding limits must be positive"));
         }
-        Ok(())
+        let roots = match (&self.ca_file, &self.tls_ca_pem) {
+            (Some(_), Some(_)) => return Err(ConfigError("set only one of ca_file or tls_ca_pem")),
+            (Some(_), None) if endpoint.scheme() != "https" => {
+                return Err(ConfigError("ca_file requires HTTPS"));
+            }
+            (Some(path), None) => {
+                let pem = read_ca_file(path).map_err(|_| ConfigError("cannot read ca_file"))?;
+                parse_ca_bundle(&pem)?
+            }
+            (None, Some(pem)) => parse_ca_bundle(pem)?,
+            (None, None) => Vec::new(),
+        };
+        Ok((endpoint, roots))
+    }
+}
+
+impl SinkFactory for ClickHouseConfig {
+    type Handle = ();
+    type Error = ConfigError;
+
+    fn build(
+        mut self,
+        validation: &ValidationLimits,
+    ) -> Result<BuiltSink<Self::Handle>, Self::Error> {
+        // The direct sink writes a single recorder batch per group.
+        self.max_group_batches = 1;
+        self.max_group_rows = validation.max_rows;
+        self.max_group_bytes = validation.max_batch_bytes;
+        self.validation_limits = validation.clone();
+        Ok((Box::new(ClickHouseSink::new(self)?), ()))
     }
 }
 
@@ -386,12 +426,17 @@ fn parse_ca_bundle(pem: &[u8]) -> Result<Vec<reqwest::Certificate>, ConfigError>
 /// bundle containing 1 to 32 certificates, suitable for
 /// [`ClickHouseConfig::tls_ca_pem`]. File errors are returned unchanged; empty,
 /// oversized, or invalid bundles return [`io::ErrorKind::InvalidData`].
-pub fn read_ca_bundle(path: impl AsRef<std::path::Path>) -> io::Result<Vec<u8>> {
+pub fn read_ca_bundle(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
+    let pem = read_ca_file(path.as_ref())?;
+    parse_ca_bundle(&pem).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    Ok(pem)
+}
+
+fn read_ca_file(path: &Path) -> io::Result<Vec<u8>> {
     let mut pem = Vec::new();
     std::fs::File::open(path)?
         .take(1024 * 1024 + 1)
         .read_to_end(&mut pem)?;
-    parse_ca_bundle(&pem).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     Ok(pem)
 }
 
@@ -413,6 +458,7 @@ fn valid_identifier(s: &str) -> bool {
 pub struct ClickHouseBatchWriter {
     config: ClickHouseConfig,
     endpoint: Url,
+    roots: Vec<reqwest::Certificate>,
     client: Option<Client>,
     schema_checked: bool,
     schema_columns: [BTreeMap<String, String>; 2],
@@ -454,11 +500,11 @@ impl ClickHouseBatchWriter {
     /// Performs no network I/O and does not create the blocking HTTP client.
     /// Construction is safe before moving the writer onto its owning worker.
     pub fn new(config: ClickHouseConfig) -> Result<Self, ConfigError> {
-        config.validate()?;
-        let endpoint = Url::parse(&config.endpoint).map_err(|_| ConfigError("invalid endpoint"))?;
+        let (endpoint, roots) = config.validated_connection()?;
         Ok(Self {
             config,
             endpoint,
+            roots,
             client: None,
             schema_checked: false,
             schema_columns: Default::default(),
@@ -635,22 +681,19 @@ impl ClickHouseBatchWriter {
         self.schema_checked = false;
         check_deadline(deadline, CommitOutcome::NotCommitted)?;
         if self.client.is_none() {
-            let mut builder = Client::builder()
+            let builder = Client::builder()
                 .tls_backend_rustls()
+                .tls_certs_merge(self.roots.iter().cloned())
                 .connect_timeout(self.config.connect_timeout)
                 .timeout(self.config.request_timeout)
                 .redirect(reqwest::redirect::Policy::none())
                 .pool_max_idle_per_host(1);
-            if let Some(pem) = &self.config.tls_ca_pem {
-                builder = builder.tls_certs_merge(
-                    parse_ca_bundle(pem).map_err(|_| invalid("invalid TLS CA bundle"))?,
-                );
-            }
             self.client = Some(
                 builder
                     .build()
                     .map_err(|_| invalid("cannot initialize ClickHouse HTTP client"))?,
             );
+            self.roots.clear();
         }
         let names = [
             &self.config.tables.counters,

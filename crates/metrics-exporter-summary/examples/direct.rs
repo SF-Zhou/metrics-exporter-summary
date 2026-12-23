@@ -12,9 +12,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             .unwrap_or_else(|_| "metrics_summary".into()),
         username: std::env::var("METRICS_CLICKHOUSE_USER").ok(),
         password: std::env::var("METRICS_CLICKHOUSE_PASSWORD").ok(),
-        tls_ca_pem: std::env::var_os("METRICS_CLICKHOUSE_CA_FILE")
-            .map(metrics_summary_sink_clickhouse::read_ca_bundle)
-            .transpose()?,
+        ca_file: std::env::var_os("METRICS_CLICKHOUSE_CA_FILE").map(Into::into),
         ..ClickHouseConfig::default()
     })?;
     // Source::new discovers the OS hostname, independently of this instance ID.
