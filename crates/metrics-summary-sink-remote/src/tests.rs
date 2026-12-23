@@ -1,5 +1,5 @@
 use super::*;
-use metrics_summary_core::{BatchId, MetricValue, Row, Source};
+use metrics_summary_core::{BatchId, MetricValue, Row, SinkFactory, Source, ValidationLimits};
 use metrics_summary_protocol::{ack, encode_ack};
 use std::{
     collections::BTreeMap,
@@ -192,6 +192,67 @@ fn http_rejects_other_media_types_malformed_and_trailing_ack_data() {
         server.join().unwrap();
     }
 }
+#[test]
+fn remote_config_uses_the_same_defaults_for_serde_and_rust() {
+    let endpoint = "tcp://[::1]:9091";
+    let from_file: RemoteConfig = toml::from_str(&format!("endpoint = '{endpoint}'")).unwrap();
+    let defaults = RemoteConfig::new(endpoint.parse().unwrap());
+    assert_eq!(
+        toml::to_string(&from_file).unwrap(),
+        toml::to_string(&defaults).unwrap()
+    );
+    for field in [
+        "limits = {}",
+        "validation = {}",
+        "tls_ca_pem = []",
+        "ca_flie = 'ca.pem'",
+    ] {
+        let input = format!("endpoint = '{endpoint}'\n{field}");
+        assert!(toml::from_str::<RemoteConfig>(&input).is_err());
+    }
+}
+
+#[test]
+fn factory_uses_recorder_validation_and_configured_ack_policy() {
+    let remote: RemoteConfig = toml::from_str(
+        r#"
+        endpoint = "tcp://127.0.0.1:9091"
+        ack_policy = "clickhouse_confirmed"
+        max_encoded_bytes = 4096
+        connect_timeout = "250ms"
+    "#,
+    )
+    .unwrap();
+    assert_eq!(remote.limits.max_encoded_bytes, 4096);
+    assert_eq!(remote.connect_timeout, Duration::from_millis(250));
+    let invalid = ValidationLimits {
+        max_batch_bytes: 0,
+        ..Default::default()
+    };
+    assert!(remote.clone().build(&invalid).is_err());
+    let (sink, ()) = remote.build(&ValidationLimits::default()).unwrap();
+    assert_eq!(
+        sink.completion_boundary(),
+        CompletionBoundary::StorageConfirmed
+    );
+}
+
+#[test]
+fn ca_file_is_checked_at_build_time_and_cannot_override_inline_roots() {
+    let mut remote: RemoteConfig = toml::from_str(
+        r#"
+        endpoint = "https://example.org/v1/batches"
+        ca_file = "Cargo.toml"
+    "#,
+    )
+    .unwrap();
+    let error = RemoteSink::new(remote.clone()).err().unwrap();
+    assert!(error.to_string().contains("TLS CA bundle"));
+    remote.tls_ca_pem = Some(vec![0]);
+    let error = RemoteSink::new(remote).err().unwrap();
+    assert!(error.to_string().contains("ca_file and tls_ca_pem"));
+}
+
 #[test]
 fn invalid_credentials_debug_and_elapsed_deadlines() {
     let mut cfg = RemoteConfig::new(Endpoint::Http(

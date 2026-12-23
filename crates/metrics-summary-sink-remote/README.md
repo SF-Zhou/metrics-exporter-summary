@@ -10,6 +10,24 @@ The collector accepts both protocols on the same port. Set
 `tcp://127.0.0.1:9091` when running the remote example. Both clients are
 available even when `default-features = false` disables `foldhash`.
 
+`RemoteConfig` supports Serde. The following TOML configures a remote sink
+directly or can be placed under `[sink]` with `type = "collector"` when using
+the exporter's built-in destinations.
+
+```toml
+endpoint = "https://collector.example.com/v1/batches"
+ack_policy = "clickhouse_confirmed"
+connect_timeout = "3s"
+request_timeout = "10s"
+max_encoded_bytes = 8388608
+```
+
+Use `ca_file` for a private CA bundle. The sink reads it during construction.
+Use `bearer_token` for authentication and keep serialized configurations private.
+The exporter supplies model validation limits from `recorder.validation`.
+Inline `tls_ca_pem` and `limits.validation` are programmatic settings excluded
+from serialization.
+
 Requests and acknowledgments use MessagePack on both transports. HTTP ingestion
 uses `POST /v1/batches` with `Content-Type: application/msgpack`; TCP uses the
 `MXS1` handshake and big-endian length-prefixed MessagePack frames. Encoded byte

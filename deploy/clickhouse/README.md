@@ -105,7 +105,7 @@ The complete direct example requires an explicit endpoint:
 
 ```sh
 METRICS_CLICKHOUSE_URL=http://127.0.0.1:8123 \
-  cargo run -p metrics-summary-sink-clickhouse --example direct
+  cargo run -p metrics-exporter-summary --features clickhouse --example direct
 ```
 
 Optional variables are `METRICS_CLICKHOUSE_DATABASE`, `METRICS_CLICKHOUSE_USER`,

@@ -262,6 +262,70 @@ fn encoding_preflight_counts_escaped_flat_labels_and_enforces_limits() {
 }
 
 #[test]
+fn serde_uses_writer_defaults_and_excludes_programmatic_settings() {
+    let config: ClickHouseConfig =
+        serde_json::from_str(r#"{"connect_timeout":"250ms","tables":{"counters":"totals"}}"#)
+            .unwrap();
+    assert_eq!(config.connect_timeout, Duration::from_millis(250));
+    assert_eq!(
+        config.request_timeout,
+        ClickHouseConfig::default().request_timeout
+    );
+    assert_eq!(config.tables.counters, "totals");
+    assert_eq!(
+        config.tables.distributions,
+        TableNames::default().distributions
+    );
+    assert!(config.wait_for_async_insert);
+    config.validate().unwrap();
+    let value = serde_json::to_value(config).unwrap();
+    assert_eq!(value["connect_timeout"], "250ms");
+    for name in [
+        "max_group_batches",
+        "max_group_bytes",
+        "max_group_rows",
+        "validation_limits",
+        "tls_ca_pem",
+    ] {
+        assert!(value.get(name).is_none());
+        assert!(serde_json::from_value::<ClickHouseConfig>(serde_json::json!({name: 1})).is_err());
+    }
+}
+
+#[test]
+fn ca_file_is_loaded_at_construction_and_requires_https_and_a_single_source() {
+    let mut config: ClickHouseConfig = serde_json::from_value(serde_json::json!({
+        "ca_file": concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"),
+    }))
+    .unwrap();
+    assert_eq!(config.validate().unwrap_err().0, "ca_file requires HTTPS");
+    config.endpoint = "https://localhost:8443".into();
+    // A readable non-PEM file passes deserialization but cannot initialize a writer.
+    let error = ClickHouseBatchWriter::new(config.clone()).unwrap_err();
+    assert!(error.0.contains("TLS CA"));
+    config.tls_ca_pem = Some(Vec::new());
+    assert!(config.validate().unwrap_err().0.contains("only one"));
+}
+
+#[test]
+fn factory_applies_recorder_validation_and_group_budgets() {
+    let config = ClickHouseConfig {
+        max_group_bytes: 0,
+        max_group_rows: 0,
+        ..Default::default()
+    };
+    let (mut sink, ()) = config
+        .build(&ValidationLimits {
+            max_name_bytes: 2,
+            ..Default::default()
+        })
+        .unwrap();
+    let error = sink.write(batch(), deadline()).unwrap_err();
+    assert_eq!(error.outcome, CommitOutcome::NotCommitted);
+    assert!(error.to_string().contains("batch validation failed"));
+}
+
+#[test]
 fn configuration_validation_redacts_credentials_and_rejects_sql_injection() {
     let config = ClickHouseConfig {
         endpoint: "http://user:secret@localhost".into(),

@@ -1,0 +1,29 @@
+application = "checkout"
+instance = "worker-1"
+# hostname = "node-1"  # Omit to use the OS hostname.
+
+[recorder]
+collect_interval = "1s"  # Use "off" for manual flush and shutdown only.
+write_timeout = "5s"
+
+# Keep one [sink] section. The default build enables memory.
+# Enable collector or clickhouse for network delivery, or sinks for all three.
+[sink]
+type = "memory"
+max_snapshots = 60
+max_retained_bytes = 67108864
+
+# [sink]
+# type = "collector"
+# endpoint = "http://127.0.0.1:9091/v1/batches"  # Or "tcp://127.0.0.1:9091"
+# bearer_token = "replace-with-collector-token"
+# ack_policy = "enqueued"  # Or "clickhouse_confirmed" if the collector allows it.
+
+# [sink]
+# type = "clickhouse"
+# endpoint = "http://127.0.0.1:8123"
+# database = "metrics_summary"
+# username = "metrics_writer"
+# password = "replace-with-database-password"
+# async_insert = true
+# wait_for_async_insert = true

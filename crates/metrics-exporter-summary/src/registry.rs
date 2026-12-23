@@ -157,6 +157,13 @@ impl Builder {
     }
     /// Starts a locally usable recorder; does not install global process state.
     pub fn build<S: Sink>(self, sink: S) -> Result<(SummaryRecorder, Control), BuildError> {
+        self.build_boxed(Box::new(sink))
+    }
+
+    pub(crate) fn build_boxed(
+        self,
+        sink: Box<dyn Sink>,
+    ) -> Result<(SummaryRecorder, Control), BuildError> {
         self.config.validate()?;
         let default_labels =
             effective_labels(&self.source, &Labels::default(), &self.config.validation)
@@ -195,7 +202,7 @@ impl Builder {
             diagnostics: Diagnostics::default(),
             last_error: Mutex::new(None),
         });
-        let control = Control::start(shared.clone(), Box::new(sink))?;
+        let control = Control::start(shared.clone(), sink)?;
         Ok((SummaryRecorder { shared, fast }, control))
     }
 }

@@ -14,6 +14,11 @@ check before either table is written. Labels cannot overwrite that table's time,
 metric-name, or numeric-value columns. Stored rows have no retry identity, so an
 uncertain write retried by the caller may produce duplicates.
 
+`ClickHouseConfig` supports Serde and implements `SinkFactory`. Use duration strings
+such as `"250ms"` for timeouts and `ca_file` for private HTTPS roots. Serialized
+configuration includes credentials. Set in-memory CA bytes and multi-batch writer
+limits in Rust. The exporter supplies its own validation limits for direct writes.
+
 See the crate API and repository `deploy/clickhouse` for schema, TLS, resource
 bounds, delivery semantics, examples and integration tests.
 

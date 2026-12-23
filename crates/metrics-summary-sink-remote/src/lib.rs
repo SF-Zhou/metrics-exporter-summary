@@ -16,13 +16,12 @@
 //! The endpoint must include the collector's `/v1/batches` path. The sink creates
 //! its HTTP client lazily on the recorder's writer thread; constructing it does
 //! not connect to the collector. Use an `https://` endpoint to enable TLS;
-//! `RemoteConfig::tls_ca_pem` adds trust roots for a private certificate authority.
+//! [`RemoteConfig::ca_file`] or [`RemoteConfig::tls_ca_pem`] adds trust roots for
+//! a private certificate authority.
 //!
 //! ```no_run
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! use metrics_exporter_summary::{metrics, Builder};
 //! use metrics_summary_sink_remote::{AckPolicy, Endpoint, RemoteConfig, RemoteSink};
-//! use std::time::Duration;
 //!
 //! let mut remote = RemoteConfig::new(Endpoint::Http(
 //!     "http://collector.example.com:9091/v1/batches".into(),
@@ -30,15 +29,7 @@
 //! remote.bearer_token = Some(std::env::var("METRICS_COLLECTOR_TOKEN")?);
 //! remote.ack_policy = AckPolicy::ClickHouseConfirmed;
 //! let sink = RemoteSink::new(remote)?;
-//! let (recorder, control) = Builder::for_service("api", "api-01")?.build(sink)?;
-//! recorder.install()?;
-//!
-//! metrics::counter!("requests.total").increment(1);
-//! metrics::histogram!("request.latency_ns").record(12_000_000.0);
-//! let report = control.shutdown(Duration::from_secs(30))?;
-//! if !report.is_success() {
-//!     return Err("metrics shutdown did not complete delivery".into());
-//! }
+//! # let _ = sink;
 //! # Ok(())
 //! # }
 //! ```
@@ -56,13 +47,17 @@
 //! config.bearer_token = Some(std::env::var("METRICS_COLLECTOR_TOKEN")?);
 //! config.ack_policy = AckPolicy::ClickHouseConfirmed;
 //! let sink = RemoteSink::new(config)?;
-//! // Pass `sink` to metrics_exporter_summary::Builder::build.
 //! # let _ = sink;
 //! # Ok(())
 //! # }
 //! ```
 //!
 //! # Delivery and resource limits
+//!
+//! Pass either sink to `metrics_exporter_summary::Builder::build`. Keep the
+//! control handle and check the shutdown report for delivery failures. The
+//! [remote example](https://github.com/SF-Zhou/metrics-exporter-summary/blob/main/crates/metrics-exporter-summary/examples/remote.rs)
+//! shows how to install the recorder and report metrics over either transport.
 //!
 //! [`AckPolicy::Enqueued`] is the default: success means the collector accepted
 //! ownership in memory, not that ClickHouse stored the batch. A collector crash
@@ -90,7 +85,10 @@
 //! for TLS proxy configuration and coordinated timeout settings.
 #![warn(missing_docs)]
 
+mod config;
+
 use bytes::Bytes;
+pub use config::{ConfigError, Endpoint, RemoteConfig};
 use metrics_summary_core::{Batch, CommitOutcome, CompletionBoundary, ErrorKind, Sink, WriteError};
 use metrics_summary_protocol::{decode_ack, encode_request, validate_ack, Status, MAX_ACK_BYTES};
 pub use metrics_summary_protocol::{AckPolicy, ProtocolLimits};
@@ -101,80 +99,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Clone, Debug)]
-/// Transport and destination for a remote collector.
-pub enum Endpoint {
-    /// Full HTTP or HTTPS ingestion URL, such as `http://collector.example.com:9091/v1/batches`.
-    Http(
-        /// Full ingestion URL with no credentials, query string, or fragment.
-        String,
-    ),
-    /// Direct TCP collector endpoint or endpoint of an optional TLS tunnel.
-    Tcp(
-        /// IPv4 or IPv6 socket address.
-        SocketAddr,
-    ),
-}
-#[derive(Clone)]
-/// Remote transport configuration, validated by [`RemoteSink::new`].
-///
-/// Use [`RemoteConfig::new`] for defaults. `Debug` redacts the endpoint and token.
-pub struct RemoteConfig {
-    /// Transport destination; HTTP requires the full ingestion path.
-    pub endpoint: Endpoint,
-    /// Required completion boundary. Defaults to [`AckPolicy::Enqueued`].
-    pub ack_policy: AckPolicy,
-    /// Optional shared token, containing 1..=4096 visible ASCII bytes when set.
-    /// Production collectors require a token; the library also permits unauthenticated tests.
-    pub bearer_token: Option<String>,
-    /// Additional PEM trust roots for a private HTTPS collector; hostname verification remains enabled.
-    /// A configured bundle must contain 1..=1,048,576 bytes and 1..=32 certificates.
-    pub tls_ca_pem: Option<Vec<u8>>,
-    /// Connection establishment timeout. Defaults to 3 seconds; must be positive and at most one hour.
-    pub connect_timeout: Duration,
-    /// Maximum duration of one write attempt, further capped by the caller's deadline.
-    /// Defaults to 10 seconds; must be positive and at most one hour.
-    pub request_timeout: Duration,
-    /// Encoded message and model validation budgets; uses [`ProtocolLimits::default`].
-    /// The encoded byte limit must be positive and fit in `u32`.
-    pub limits: ProtocolLimits,
-}
-impl std::fmt::Debug for RemoteConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RemoteConfig")
-            .field("endpoint", &"[configured]")
-            .field("ack_policy", &self.ack_policy)
-            .field(
-                "bearer_token",
-                &self.bearer_token.as_ref().map(|_| "[REDACTED]"),
-            )
-            .field("request_timeout", &self.request_timeout)
-            .finish_non_exhaustive()
-    }
-}
-impl RemoteConfig {
-    /// Configure an endpoint with Enqueued acknowledgment, default protocol
-    /// limits, 3-second connect and 10-second request timeouts, and no token.
-    /// The endpoint selects HTTP, HTTPS, or TCP. Validation happens in [`RemoteSink::new`].
-    pub fn new(endpoint: Endpoint) -> Self {
-        Self {
-            endpoint,
-            ack_policy: AckPolicy::Enqueued,
-            bearer_token: None,
-            tls_ca_pem: None,
-            connect_timeout: Duration::from_secs(3),
-            request_timeout: Duration::from_secs(10),
-            limits: ProtocolLimits::default(),
-        }
-    }
-}
-#[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-/// Invalid endpoint, credentials, TLS roots, timeout, or resource limits.
-pub struct ConfigError(
-    /// Configuration failure description.
-    pub String,
-);
 fn error(kind: ErrorKind, outcome: CommitOutcome, message: impl Into<String>) -> WriteError {
     WriteError::new(kind, outcome, message)
 }
@@ -210,66 +134,14 @@ pub struct RemoteSink {
     stream: Option<TcpStream>,
 }
 impl RemoteSink {
-    /// Validate configuration without opening a connection or creating a runtime.
+    /// Read the optional CA file and validate configuration without opening a connection.
     ///
     /// Returns [`ConfigError`] for invalid limits, timeouts, authentication,
     /// TLS roots, or a malformed or unsupported HTTP endpoint.
     /// Use and drop the sink on the recorder's synchronous writer thread.
     pub fn new(config: RemoteConfig) -> Result<Self, ConfigError> {
-        config
-            .limits
-            .validation
-            .validate()
-            .map_err(|error| ConfigError(error.to_string()))?;
-        if config.connect_timeout.is_zero()
-            || config.request_timeout.is_zero()
-            || config.connect_timeout > Duration::from_secs(3600)
-            || config.request_timeout > Duration::from_secs(3600)
-            || config.limits.max_encoded_bytes == 0
-            || config.limits.max_encoded_bytes > u32::MAX as usize
-        {
-            return Err(ConfigError(
-                "timeouts must be positive and at most one hour; encoded limits must be positive and fit u32".into(),
-            ));
-        }
-        if config.bearer_token.as_ref().is_some_and(|v| {
-            v.is_empty() || v.len() > 4096 || !v.bytes().all(|b| b.is_ascii_graphic())
-        }) {
-            return Err(ConfigError("invalid bearer token".into()));
-        }
-        if let Some(pem) = &config.tls_ca_pem {
-            if pem.is_empty() || pem.len() > 1024 * 1024 {
-                return Err(ConfigError(
-                    "TLS CA bundle must contain 1..=1048576 bytes".into(),
-                ));
-            }
-            let certificates = reqwest::Certificate::from_pem_bundle(pem)
-                .map_err(|_| ConfigError("invalid TLS CA bundle".into()))?;
-            if certificates.is_empty() || certificates.len() > 32 {
-                return Err(ConfigError(
-                    "TLS CA bundle must contain 1..=32 certificates".into(),
-                ));
-            }
-        }
-        if let Endpoint::Http(endpoint) = &config.endpoint {
-            let url = url::Url::parse(endpoint).map_err(|e| ConfigError(e.to_string()))?;
-            if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
-                return Err(ConfigError(
-                    "HTTP or HTTPS endpoint with a host is required".into(),
-                ));
-            }
-            if !url.username().is_empty()
-                || url.password().is_some()
-                || url.query().is_some()
-                || url.fragment().is_some()
-            {
-                return Err(ConfigError(
-                    "endpoint must not contain credentials, query, or fragment".into(),
-                ));
-            }
-        }
         Ok(Self {
-            config,
+            config: config.prepare()?,
             retry: None,
             client: None,
             stream: None,

@@ -5,18 +5,10 @@ use metrics_exporter_summary::{metrics, Builder, Config};
 use metrics_summary_sink_remote::{AckPolicy, Endpoint, RemoteConfig, RemoteSink};
 use std::time::Duration;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let address = std::env::var("METRICS_COLLECTOR_URL")?;
-    let endpoint = match address.strip_prefix("tcp://") {
-        Some(socket) => Endpoint::Tcp(socket.parse()?),
-        None => Endpoint::Http(address),
-    };
+    let endpoint: Endpoint = std::env::var("METRICS_COLLECTOR_URL")?.parse()?;
     let mut remote = RemoteConfig::new(endpoint);
     remote.bearer_token = Some(std::env::var("METRICS_COLLECTOR_TOKEN")?);
-    if let Endpoint::Http(_) = &remote.endpoint {
-        remote.tls_ca_pem = std::env::var_os("METRICS_COLLECTOR_CA_FILE")
-            .map(std::fs::read)
-            .transpose()?;
-    }
+    remote.ca_file = std::env::var_os("METRICS_COLLECTOR_CA_FILE").map(Into::into);
     remote.ack_policy = match std::env::var("METRICS_ACK_POLICY").as_deref() {
         Ok("confirmed") => AckPolicy::ClickHouseConfirmed,
         Ok("enqueued") | Err(_) => AckPolicy::Enqueued,

@@ -138,15 +138,19 @@ Counter 和 Gauge 不经过 t-digest，sampler 读取它们的逻辑状态并放
 
 | Crate | 职责 | 主要内部依赖 |
 | --- | --- | --- |
-| `metrics-summary-core` | 不可变 Batch/Row、身份与时间模型、Sink、写出错误及确认合同 | 无其他本项目 crate；不依赖 `metrics`、t-digest、网络 SDK 或运行时 |
-| `metrics-exporter-summary` | `metrics::Recorder`、注册表、线程分片、sampler、writer、控制与诊断 | core；以及 `metrics` 和草图实现 |
+| `metrics-summary-core` | 不可变 Batch/Row、身份与时间模型、Sink、SinkFactory、写出错误及确认合同 | 无其他本项目 crate；不依赖 `metrics`、t-digest、网络 SDK 或运行时 |
+| `metrics-exporter-summary` | `metrics::Recorder`、注册表、线程分片、sampler、writer、控制与诊断 | core、`metrics` 和草图实现，默认只引入内存后端 |
 | `metrics-summary-sink-memory` | 有界快照历史、MemorySink、SnapshotReader | core |
 | `metrics-summary-sink-clickhouse` | 共享行映射、组写入器、ClickHouseSink、建表及查询模板 | core、ClickHouse 客户端依赖 |
 | `metrics-summary-protocol` | wire DTO、编码与解码、版本、请求/ACK/错误消息 | core、序列化依赖；不依赖网络传输或 ClickHouse |
 | `metrics-summary-sink-remote` | RemoteSink、HTTP/TCP 连接、超时、ACK 校验和错误分类 | core、protocol、网络客户端依赖 |
 | `metrics-summary-collector` | 接收、准入、合批、写入、ACK、优雅关闭及可选的自监控 | core、protocol、sink-clickhouse，`self-metrics` feature 引入 metrics-exporter-summary |
 
-核心 crate 重导出用户配置 recorder 常用的 core 类型；后端由应用显式构造并传给 builder。核心 crate 不反向依赖所有 sink，因此仅使用内存后端的压测或单测不会引入 ClickHouse、HTTP 和异步运行时。
+`ExporterConfig<S = SinkConfig>` 统一配置服务身份、recorder 和一个后端。内置的 `SinkConfig` 通过 `sink.type` 选择已编译的后端。默认只启用 `memory`，`collector` 和 `clickhouse` 可分别启用，`sinks` 同时启用三者。选择未启用的后端会在反序列化时报错。配置序列化会保留凭据，不能直接写入日志。
+
+每个后端的 crate 在自身配置类型上实现 Serde 和 `SinkFactory`，负责默认值、校验和构造。`ExporterConfig::build` 将 recorder 的 `ValidationLimits` 传给选定的工厂，把构造出的 sink 交给 writer，并通过 `exporter.sink_handle` 返回后端定义的句柄。内置配置用 `SinkHandle` 表示所选后端，`SinkHandle::Memory` 持有 `SnapshotReader`。
+
+第三方后端可以直接使用 `ExporterConfig<MyConfig>`，由 `MyConfig` 定义 `[sink]` 的格式和句柄类型，无需修改内置枚举。应用也可像 collector 自监控一样将已构造的 sink 传给 `Builder::build`。两条路径均可关闭 exporter 的默认 feature，省去所有内置后端依赖。
 
 公共模型在 core；wire 格式在 protocol；数据库列模型在 ClickHouse crate。通过显式转换连接三者，不把数据库行结构或某个序列化库的类型直接当作统一业务模型。Cargo crate 版本、wire 协议版本与 ClickHouse 表版本分别管理。
 

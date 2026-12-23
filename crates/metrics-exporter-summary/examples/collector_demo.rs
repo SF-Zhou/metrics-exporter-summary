@@ -7,7 +7,7 @@
 //! ```sh
 //! METRICS_COLLECTOR_URL=http://collector.example.com:10000/v1/batches \
 //! METRICS_COLLECTOR_TOKEN=... \
-//! cargo run -p metrics-summary-sink-remote --example collector_demo
+//! cargo run -p metrics-exporter-summary --features collector --example collector_demo
 //! ```
 //!
 //! Use `METRICS_COLLECTOR_URL=tcp://127.0.0.1:9091` for framed TCP.
@@ -31,11 +31,7 @@ use metrics_summary_sink_remote::{AckPolicy, Endpoint, RemoteConfig, RemoteSink}
 use std::{thread, time::Duration};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let address = std::env::var("METRICS_COLLECTOR_URL")?;
-    let endpoint = match address.strip_prefix("tcp://") {
-        Some(socket) => Endpoint::Tcp(socket.parse()?),
-        None => Endpoint::Http(address),
-    };
+    let endpoint: Endpoint = std::env::var("METRICS_COLLECTOR_URL")?.parse()?;
     let token = std::env::var("METRICS_COLLECTOR_TOKEN")?;
     let mut remote = RemoteConfig::new(endpoint);
     remote.bearer_token = Some(token);

@@ -19,9 +19,11 @@ foldhash = ["metrics-summary-protocol/foldhash"]
 
 [dependencies]
 bytes.workspace = true
+humantime-serde.workspace = true
 metrics-summary-core.workspace = true
 metrics-summary-protocol.workspace = true
 reqwest.workspace = true
+serde.workspace = true
 url.workspace = true
 thiserror.workspace = true
 
@@ -29,5 +31,5 @@ thiserror.workspace = true
 workspace = true
 
 [dev-dependencies]
-metrics-exporter-summary.workspace = true
+toml.workspace = true
 uuid.workspace = true

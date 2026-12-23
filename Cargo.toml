@@ -13,7 +13,8 @@ repository = "https://github.com/SF-Zhou/metrics-exporter-summary"
 [workspace.dependencies]
 # Forward the batch hashing feature explicitly so other workspace paths cannot re-enable it.
 metrics-summary-core = { path = "crates/metrics-summary-core", version = "0.1.0-rc.3", default-features = false }
-metrics-exporter-summary = { path = "crates/metrics-exporter-summary", version = "0.1.0-rc.3" }
+# Collector self-monitoring constructs its own sink.
+metrics-exporter-summary = { path = "crates/metrics-exporter-summary", version = "0.1.0-rc.3", default-features = false }
 metrics-summary-sink-memory = { path = "crates/metrics-summary-sink-memory", version = "0.1.0-rc.3", default-features = false }
 metrics-summary-sink-clickhouse = { path = "crates/metrics-summary-sink-clickhouse", version = "0.1.0-rc.3", default-features = false }
 metrics-summary-protocol = { path = "crates/metrics-summary-protocol", version = "0.1.0-rc.3", default-features = false }
@@ -21,6 +22,7 @@ metrics-summary-sink-remote = { path = "crates/metrics-summary-sink-remote", ver
 metrics = "0.25"
 tdigest = "1.1"
 serde = { version = "1.0", features = ["derive"] }
+humantime-serde = "1.1"
 serde_json = "1.0"
 uuid = { version = "1.29", features = ["v4", "serde"] }
 hashbrown = { version = "0.17", default-features = false }

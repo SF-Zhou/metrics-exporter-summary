@@ -30,7 +30,7 @@ Use a private IP or loopback to restrict the bind address. When upgrading
 from [rc.1](https://github.com/SF-Zhou/metrics-exporter-summary/blob/v0.1.0-rc.1/deploy/collector/README.md),
 replace `http_listen` and `tcp_listen` with `listen` and update clients,
 port mappings and proxies to use the chosen port. On the collector host,
-the [remote example](../../crates/metrics-summary-sink-remote/examples/remote.rs)
+the [remote example](../../crates/metrics-exporter-summary/examples/remote.rs)
 accepts either of these values for `METRICS_COLLECTOR_URL`.
 
 | Protocol | Example URL |

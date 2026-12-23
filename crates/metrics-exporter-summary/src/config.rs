@@ -1,11 +1,17 @@
 use std::time::Duration;
 
 /// Bounded recorder resource and scheduling configuration.
-#[derive(Debug, Clone)]
+///
+/// Serde uses duration strings such as `"250ms"` or `"1s"`. Omitted fields
+/// use the same defaults as [`Config::default`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Config {
     /// Automatic sampling starts at multiples of this period since the Unix epoch.
     /// Defaults to 1 second. Missed boundaries are skipped.
-    /// `None` disables automatic sampling; explicit flush/shutdown still collect.
+    /// `None` (serialized as `"off"`) disables automatic sampling.
+    /// Explicit flush and shutdown still collect.
+    #[serde(with = "collect_interval")]
     pub collect_interval: Option<Duration>,
     /// Maximum centroids retained by each digest.
     pub digest_compression: usize,
@@ -37,19 +43,51 @@ pub struct Config {
     /// Outstanding flush controls, including queued and writer-side waiters.
     pub max_control_requests: usize,
     /// Deadline for one sink attempt.
+    #[serde(with = "humantime_serde")]
     pub write_timeout: Duration,
     /// Total time from collection to the end of retries (includes queue wait).
+    #[serde(with = "humantime_serde")]
     pub retry_deadline: Duration,
     /// Maximum sink attempts, including the first.
     pub max_write_attempts: usize,
     /// Initial exponential retry delay. Jitter is deterministic per session,
     /// batch sequence and attempt. It adds up to 25% before the cap applies.
+    #[serde(with = "humantime_serde")]
     pub retry_initial_backoff: Duration,
     /// Maximum delay between attempts. Once capped, retries are spread
     /// between 80% and 100% of this limit.
+    #[serde(with = "humantime_serde")]
     pub retry_max_backoff: Duration,
     /// Default budget used by `Control::shutdown_default`.
+    #[serde(with = "humantime_serde")]
     pub shutdown_timeout: Duration,
+}
+
+// TOML has no null. Omitting a disabled interval would restore the default.
+mod collect_interval {
+    use serde::{de::IntoDeserializer, Deserialize, Deserializer, Serializer};
+    use std::time::Duration;
+
+    pub fn serialize<S: Serializer>(
+        interval: &Option<Duration>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match interval {
+            Some(duration) => humantime_serde::serialize(duration, serializer),
+            None => serializer.serialize_str("off"),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Duration>, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        if value == "off" {
+            Ok(None)
+        } else {
+            humantime_serde::deserialize(value.into_deserializer()).map(Some)
+        }
+    }
 }
 
 impl Default for Config {
@@ -173,5 +211,40 @@ impl Config {
             })
             .ok_or_else(|| BuildError("shard memory configuration overflows usize".into()))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interval_distinguishes_default_manual_and_invalid_zero() {
+        let default: Config = toml::from_str("").unwrap();
+        assert_eq!(default.collect_interval, Some(Duration::from_secs(1)));
+        let manual: Config = toml::from_str(r#"collect_interval = "off""#).unwrap();
+        assert_eq!(manual.collect_interval, None);
+        let zero: Config = toml::from_str(r#"collect_interval = "0s""#).unwrap();
+        assert_eq!(zero.collect_interval, Some(Duration::ZERO));
+        assert!(zero.validate().is_err());
+        assert!(toml::from_str::<Config>(r#"collection_interval = "1s""#).is_err());
+    }
+
+    #[test]
+    fn durations_round_trip_in_toml_and_json() {
+        for collect_interval in [None, Some(Duration::new(1, 7))] {
+            let config = Config {
+                collect_interval,
+                write_timeout: Duration::from_nanos(123_456_789),
+                ..Config::default()
+            };
+            let toml: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+            let json: Config =
+                serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+            for decoded in [toml, json] {
+                assert_eq!(decoded.collect_interval, collect_interval);
+                assert_eq!(decoded.write_timeout, config.write_timeout);
+            }
+        }
     }
 }
