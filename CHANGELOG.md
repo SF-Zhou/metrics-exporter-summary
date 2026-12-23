@@ -15,6 +15,12 @@ All seven crates in this workspace share a release version.
   8,192 pending batches within 2 GiB, 256 batches per write group and 262,144
   deduplication entries. Review memory and open-file limits when upgrading.
 
+### Fixed
+
+- Collector self-metrics now honor `[clickhouse].async_insert`. This restores
+  self-monitoring histograms on ClickHouse 22.8.4.7 when asynchronous inserts
+  are enabled.
+
 ## 0.1.0-rc.2
 
 ### Upgrading from 0.1.0-rc.1

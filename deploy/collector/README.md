@@ -159,9 +159,11 @@ precision of the existing ClickHouse tables.
 The only labels are `host` and `instance`. Set a distinct `instance` for each collector on the
 same host (default `"collector"`). Reserve the `collector.` prefix for these metrics.
 
-A dedicated recorder and ClickHouse sink use the existing `[clickhouse]` connection
-settings and tables. The recorder batches each window and writes synchronously
-on its own worker, even when business writes use `async_insert`.
+A dedicated recorder and ClickHouse sink use the same connection settings,
+tables and `[clickhouse].async_insert` setting as business writes. With
+`async_insert = true`, the self-monitoring worker waits for ClickHouse to
+confirm each insert. Allow for server-side buffering of both tables within
+the one-second export budget.
 Samples bypass ingestion, deduplication, grouping and ACKs. Export is best
 effort. Shutdown waits up to one second for the final export within the existing
 `shutdown_timeout_ms` budget. A database outage can leave gaps in these metrics.
